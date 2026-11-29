@@ -51,6 +51,21 @@ pub fn open_in_memory() -> Result<Connection> {
 }
 
 fn migrate(conn: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    conn.create_scalar_function(
+        "magpie_hebrew_terms",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| {
+            let text = ctx
+                .get_raw(0)
+                .as_str()
+                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            Ok(crate::hebrew::index_terms(text))
+        },
+    )?;
     // additive migration for dbs created before thumbnails existed
     let _ = conn.execute("ALTER TABLE files ADD COLUMN thumb BLOB", []);
     // mtime at which OCR last ran for this file (NULL = never); files are
@@ -166,15 +181,6 @@ fn migrate(conn: &Connection) -> Result<()> {
             ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
         END;
         CREATE TRIGGER IF NOT EXISTS files_rev_ad AFTER DELETE ON files BEGIN
-            INSERT INTO meta(key, value) VALUES ('files_rev', '1')
-            ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
-        END;
-        -- only a real move: the indexer's upsert writes folder_id back
-        -- unchanged on every content change (dropped first: a build of
-        -- 2026-10-21 made it without the WHEN)
-        DROP TRIGGER IF EXISTS files_rev_au;
-        CREATE TRIGGER files_rev_au AFTER UPDATE OF path, folder_id ON files
-        WHEN old.path IS NOT new.path OR old.folder_id IS NOT new.folder_id BEGIN
             INSERT INTO meta(key, value) VALUES ('files_rev', '1')
             ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
         END;
@@ -385,6 +391,11 @@ fn migrate(conn: &Connection) -> Result<()> {
     // and the page summary Firefox records; filled by the next history sync
     ensure_column(conn, "history", "first_visit", "INTEGER")?;
     ensure_column(conn, "history", "description", "TEXT")?;
+    ensure_column(conn, "files", "ocr_revision", "TEXT")?;
+    ensure_column(conn, "files", "thumb_revision", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "files", "ocr_attempt_revision", "TEXT")?;
+    ensure_column(conn, "video_shots", "ocr_revision", "TEXT")?;
+    ensure_column(conn, "video_shots", "ocr_attempt_revision", "TEXT")?;
     // zips indexed before their entry lists were: once, mark them changed so
     // the next walk reads them again (the walk re-reads a file whose mtime
     // differs from the index's)
@@ -412,6 +423,76 @@ fn migrate(conn: &Connection) -> Result<()> {
         );
         "#,
     )?;
+    migrate_file_revision_trigger(conn)?;
+    migrate_hebrew_index(conn)?;
+    Ok(())
+}
+
+fn migrate_file_revision_trigger(conn: &Connection) -> Result<()> {
+    const KEY: &str = "files_rev_trigger_version";
+    if meta_get(conn, KEY)?.as_deref() == Some("1") {
+        return Ok(());
+    }
+    let tx = write_tx(conn)?;
+    if meta_get(&tx, KEY)?.as_deref() != Some("1") {
+        // Older builds may lack the WHEN clause. Repair once, atomically:
+        // repeated schema changes race live inserts on other connections.
+        tx.execute_batch(
+            "DROP TRIGGER IF EXISTS files_rev_au;
+             CREATE TRIGGER files_rev_au AFTER UPDATE OF path, folder_id ON files
+             WHEN old.path IS NOT new.path OR old.folder_id IS NOT new.folder_id BEGIN
+                 INSERT INTO meta(key, value) VALUES ('files_rev', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;
+             END;",
+        )?;
+        meta_set(&tx, KEY, "1")?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_hebrew_index(conn: &Connection) -> Result<()> {
+    const KEY: &str = "file_hebrew_index";
+    if meta_get(conn, KEY)?.as_deref() == Some("1") {
+        return Ok(());
+    }
+    let tx = write_tx(conn)?;
+    // Two connections can open the same database before either has migrated it.
+    if meta_get(&tx, KEY)?.as_deref() != Some("1") {
+        tx.execute_batch(
+            "ALTER TABLE files ADD COLUMN he_terms TEXT AS (
+                magpie_hebrew_terms(name || ' ' || path || ' ' || coalesce(content, ''))
+             ) VIRTUAL;
+             DROP TRIGGER files_ai;
+             DROP TRIGGER files_ad;
+             DROP TRIGGER files_au;
+             DROP TABLE files_fts;
+             CREATE VIRTUAL TABLE files_fts USING fts5(
+                 name, path, content, he_terms,
+                 content='files', content_rowid='id', tokenize='unicode61'
+             );
+             CREATE TRIGGER files_ai AFTER INSERT ON files BEGIN
+                 INSERT INTO files_fts(rowid, name, path, content, he_terms)
+                 VALUES (new.id, new.name, new.path, new.content, new.he_terms);
+             END;
+             CREATE TRIGGER files_ad AFTER DELETE ON files BEGIN
+                 INSERT INTO files_fts(files_fts, rowid, name, path, content, he_terms)
+                 VALUES ('delete', old.id, old.name, old.path, old.content, old.he_terms);
+             END;
+             CREATE TRIGGER files_au AFTER UPDATE ON files
+                 WHEN old.id IS NOT new.id OR old.name IS NOT new.name
+                   OR old.path IS NOT new.path OR old.content IS NOT new.content BEGIN
+                 INSERT INTO files_fts(files_fts, rowid, name, path, content, he_terms)
+                 VALUES ('delete', old.id, old.name, old.path, old.content, old.he_terms);
+                 INSERT INTO files_fts(rowid, name, path, content, he_terms)
+                 VALUES (new.id, new.name, new.path, new.content, new.he_terms);
+             END;
+             INSERT INTO files_fts(files_fts) VALUES ('rebuild');
+             INSERT INTO files_fts(files_fts, rank) VALUES ('integrity-check', 1);",
+        ).context("rebuild the file index with Hebrew search terms")?;
+        meta_set(&tx, KEY, "1")?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -736,6 +817,117 @@ pub fn build_fts_query(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hebrew_keyword_search_preserves_text_and_ranks_exact_matches_first() {
+        let conn = open_in_memory().unwrap();
+        conn.execute("INSERT INTO folders(id, path) VALUES (1, '/w')", [])
+            .unwrap();
+        let fixtures = [
+            (1, "הבית הבית הבית"),
+            (2, "בַּיִת־עִבְרִית English"),
+            (3, "ובבית"),
+            (4, "צה״ל מלון המלון מים"),
+            (5, "מֶלֶכְ עבודתו"),
+        ];
+        for (id, content) in fixtures {
+            conn.execute(
+                "INSERT INTO files(id, folder_id, path, name, size, mtime, content)
+                 VALUES (?1, 1, '/w/' || ?1, 'n', 1, 1, ?2)",
+                params![id, content],
+            )
+            .unwrap();
+        }
+        let hits = |query| {
+            crate::files::files_fts_search(&conn, query, 10)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        let house = hits("בית");
+        assert_eq!(house.first(), Some(&2));
+        assert_eq!(house.len(), 3);
+        assert!(house.contains(&1) && house.contains(&3));
+        assert_eq!(hits("בבית English"), [2]);
+        assert_eq!(hits("בַּיִת־עִבְרִית"), [2]);
+        assert_eq!(hits("צה\"ל"), [4]);
+        assert_eq!(hits("מלכ"), [5]);
+        assert!(hits("עבודה").is_empty());
+        assert!(hits("לון").is_empty());
+        assert!(hits("ים").is_empty());
+        assert_eq!(hits("Engl"), [2]);
+        let raw: String = conn
+            .query_row("SELECT content FROM files WHERE id = 2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw, fixtures[1].1);
+    }
+
+    #[test]
+    fn hebrew_index_rebuild_rolls_back_then_migrates_legacy_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE folders(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
+             INSERT INTO folders VALUES (1, '/w');
+             CREATE TABLE files (
+                 id INTEGER PRIMARY KEY, folder_id INTEGER NOT NULL REFERENCES folders(id),
+                 path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, ext TEXT,
+                 size INTEGER NOT NULL, mtime INTEGER NOT NULL, content TEXT
+             );
+             INSERT INTO files VALUES (1, 1, '/w/a.txt', 'a.txt', 'txt', 1, 1, 'English ובבית');
+             CREATE VIRTUAL TABLE files_fts USING fts5(
+                 name, path, content, content='files', content_rowid='id', tokenize='unicode61'
+             );
+             INSERT INTO files_fts(files_fts) VALUES ('rebuild');
+             CREATE TEMP TRIGGER fail_index_marker BEFORE INSERT ON meta
+               WHEN new.key = 'file_hebrew_index' BEGIN
+                 SELECT RAISE(ABORT, 'test failure before commit');
+               END;",
+        )
+        .unwrap();
+        assert!(migrate(&conn).is_err());
+        assert_eq!(meta_get(&conn, "file_hebrew_index").unwrap(), None);
+        let english: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM files_fts WHERE files_fts MATCH 'English'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(english, 1);
+        assert!(conn.prepare("SELECT he_terms FROM files").is_err());
+
+        conn.execute("DROP TRIGGER fail_index_marker", []).unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(
+            meta_get(&conn, "file_hebrew_index").unwrap().as_deref(),
+            Some("1")
+        );
+        let rows_match: bool = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM files) = (SELECT count(*) FROM files_fts_docsize)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(rows_match);
+        let count = |query| crate::files::files_fts_search(&conn, query, 10).unwrap().len();
+        assert_eq!(count("בית"), 1);
+        assert_eq!(count("English"), 1);
+        conn.execute("UPDATE files SET content = 'בַּלוֹן' WHERE id = 1", [])
+            .unwrap();
+        assert_eq!(count("בית"), 0);
+        assert_eq!(count("בלון"), 1);
+        conn.execute("DELETE FROM files WHERE id = 1", []).unwrap();
+        assert_eq!(count("בלון"), 0);
+        conn.execute(
+            "INSERT INTO files_fts(files_fts, rank) VALUES ('integrity-check', 1)",
+            [],
+        )
+        .unwrap();
+    }
 
     #[test]
     fn zips_indexed_without_their_list_are_walked_again_once() {

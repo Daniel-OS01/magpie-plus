@@ -1,0 +1,14 @@
+{
+  "bundle": {
+    "resources": {
+      "lib/windows-x64/onnxruntime.dll": "onnxruntime.dll",
+      "lib/windows-x64/LICENSE": "licenses/ONNX-Runtime-LICENSE.txt",
+      "lib/windows-x64/ThirdPartyNotices.txt": "licenses/ONNX-Runtime-ThirdPartyNotices.txt",
+      "lib/windows-x64/Magpie-LICENSE.txt": "licenses/Magpie-LICENSE.txt"
+    },
+    "windows": {
+      "nsis": {"installMode": "currentUser"},
+      "webviewInstallMode": {"type": "downloadBootstrapper"}
+    }
+  }
+}

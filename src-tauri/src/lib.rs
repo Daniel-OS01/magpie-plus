@@ -24,6 +24,7 @@ use magpie_core::embed::Embedder;
 use magpie_core::files::{self, FileHit, FolderInfo};
 use magpie_core::github::GithubClient;
 use magpie_core::history;
+use magpie_core::ocr::OcrEngine;
 use magpie_core::search::{self, SearchResult, VectorStore};
 use magpie_core::siglip::Siglip;
 use magpie_core::sync;
@@ -91,7 +92,7 @@ struct AppState {
     /// badge and the extra tray menu item.
     update_badge: Arc<StdMutex<String>>,
     /// OCR engine, present only while the setting is on and init succeeded.
-    ocr: Arc<StdMutex<Option<magpie_core::ocr::Ocr>>>,
+    ocr: Arc<StdMutex<Option<OcrEngine>>>,
     /// "" (off/unchecked) / download progress / "ready" / "failed: <why>".
     ocr_status: Arc<StdMutex<String>>,
     ocr_initing: Arc<AtomicBool>,
@@ -990,6 +991,12 @@ fn take_launch_request() -> Option<cli::Request> {
     FIRST_LAUNCH.lock().ok()?.take()
 }
 
+const HEBREW_LOCAL_ID: &str = "com.dfine.magpie.hebrew-local";
+
+fn is_hebrew_local(app: &AppHandle) -> bool {
+    app.config().identifier == HEBREW_LOCAL_ID
+}
+
 pub fn run() {
     // The AppImage keeps running on X11 (XWayland under Wayland), as it did
     // when the bundler forced it; tauri-cli 2.12 stopped forcing it while
@@ -1000,7 +1007,14 @@ pub fn run() {
     if std::env::var_os("APPIMAGE").is_some() && std::env::var_os("GDK_BACKEND").is_none() {
         std::env::set_var("GDK_BACKEND", "x11");
     }
-    // `mut` is only exercised by the macOS activation-policy call below
+    let context = tauri::generate_context!();
+    if std::env::var_os("MAGPIE_REQUIRE_HEBREW_LOCAL").is_some()
+        && context.config().identifier != HEBREW_LOCAL_ID
+    {
+        eprintln!("Expected the Hebrew Local build. Exiting before plugins and data access.");
+        return;
+    }
+    // `mut` is only exercised by the macOS activation-policy call below.
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut app = tauri::Builder::default()
         // Registered before everything else so a second launch exits before it
@@ -1032,7 +1046,6 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         // launch at login: a LaunchAgent on macOS, the HKCU Run key on
         // Windows, an XDG autostart entry on Linux. Off until the user
@@ -1042,10 +1055,19 @@ pub fn run() {
             None,
         ))
         .setup(|app| {
-            log::info!("magpie v{} starting", app.package_info().version);
+            log::info!("{} v{} starting", app.package_info().name, app.package_info().version);
             // macOS activation policy is set in `run`, before the event loop
             // starts; doing it here is too late for the palette window.
             let data_dir = app.path().app_data_dir()?;
+            if is_hebrew_local(app.handle()) {
+                if data_dir.file_name().and_then(|s| s.to_str()) != Some(HEBREW_LOCAL_ID) {
+                    return Err(anyhow::anyhow!("unexpected data directory for Hebrew Local").into());
+                }
+                log::info!("Hebrew Local data directory: {}", data_dir.display());
+                if let Some(window) = app.get_webview_window("main") {
+                    window.set_title("Magpie Plus (Local)")?;
+                }
+            }
             let db_path = data_dir.join("stars.db");
             let model_dir = data_dir.join("models");
             let conn = db::open(&db_path)?;
@@ -1306,6 +1328,7 @@ pub fn run() {
                 let mut elapsed: u64 = 0;
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    spawn_ocr_index(periodic.clone());
                     elapsed += 1;
                     let every = rescan_minutes(&periodic);
                     if every == 0 || elapsed < every {
@@ -1315,8 +1338,6 @@ pub fn run() {
                     spawn_local_index(periodic.clone());
                     spawn_bookmark_sync(periodic.clone());
                     spawn_video_index(periodic.clone());
-                    // no-op unless the engine is loaded (OCR setting on)
-                    spawn_ocr_index(periodic.clone());
                 }
             });
             Ok(())
@@ -1328,7 +1349,7 @@ pub fn run() {
             }
         })
         .invoke_handler(commands::invoke_handler())
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application");
     // A launcher is an accessory app, like Spotlight: no Dock icon, no Cmd-Tab
     // entry, and its windows can overlay another app's full-screen Space.

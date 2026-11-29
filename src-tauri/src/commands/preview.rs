@@ -86,12 +86,18 @@ pub(crate) async fn get_preview(
             }
             if files::is_image_ext(ext.as_deref()) {
                 // large preview rendered fresh from disk (index only keeps 96px)
+                drop(conn);
                 let b64 = tokio::task::spawn_blocking(move || {
                     files::preview_b64_for(std::path::Path::new(&path), 560)
                 })
                 .await
                 .map_err(err_str)?;
-                return Ok(json!({ "kind": "image", "image": b64 }));
+                let (text, clipped_head, clipped_tail) =
+                    text_window(content.as_deref().unwrap_or_default(), query.as_deref(), false);
+                return Ok(json!({
+                    "kind": "image", "image": b64, "text": text,
+                    "clipped_head": clipped_head, "clipped_tail": clipped_tail,
+                }));
             }
             if ext.as_deref().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
                 // what the zip holds, read fresh from its central directory:

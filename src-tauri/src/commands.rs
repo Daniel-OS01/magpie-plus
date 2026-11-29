@@ -106,6 +106,7 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         settings::import_settings,
         settings::set_update_badge,
         models::set_ocr,
+        models::set_tesseract_path,
         models::set_ocr_pdf,
         notices::set_term_notify,
         actions::calc_query,

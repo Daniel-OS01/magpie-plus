@@ -1,0 +1,9 @@
+{
+  "productName": "Magpie Plus (Local)",
+  "identifier": "com.dfine.magpie.hebrew-local",
+  "build": {
+    "beforeDevCommand": "pnpm dev --port 1421 --strictPort",
+    "devUrl": "http://localhost:1421"
+  },
+  "bundle": { "active": false, "createUpdaterArtifacts": false }
+}

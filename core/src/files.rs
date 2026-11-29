@@ -2,7 +2,7 @@
 //! `.gitignore` files are respected, hidden files skipped, symlinks not
 //! followed — the index never leaves the allow-listed roots.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use ignore::WalkBuilder;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -58,6 +58,8 @@ const MAX_CHUNKS_PER_FILE: usize = 128;
 
 /// Image formats indexed for SigLIP visual search (no text content stored).
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "gif"];
+const FILE_THUMB_EDGE: u32 = 384;
+const FILE_THUMB_REVISION: i64 = 1;
 
 /// Office formats: zip archives whose XML parts we strip to plain text.
 const OFFICE_EXTS: &[&str] = &["docx", "xlsx", "pptx"];
@@ -229,8 +231,7 @@ struct Scan<'a> {
     folders: Vec<FolderInfo>,
     roots: Vec<PathBuf>,
     skip_worktrees: bool,
-    /// path -> (id, mtime, size), as the index had it before this scan
-    known: HashMap<String, (i64, i64, i64)>,
+    known: HashMap<String, IndexedFile>,
     seen: HashSet<String>,
     report: IndexReport,
     /// Each folder's own ignore rules (.gitignore, .git/info/exclude), read
@@ -238,16 +239,29 @@ struct Scan<'a> {
     ignores: HashMap<PathBuf, Option<ignore::gitignore::Gitignore>>,
 }
 
+struct IndexedFile {
+    id: i64,
+    mtime: i64,
+    size: i64,
+    thumb_revision: i64,
+}
+
 impl<'a> Scan<'a> {
     fn new(conn: &'a Connection) -> Result<Self> {
         let limits = limits_from(conn);
-        let mut known: HashMap<String, (i64, i64, i64)> = HashMap::new();
+        let mut known = HashMap::new();
         {
-            let mut stmt = conn.prepare("SELECT path, id, mtime, size FROM files")?;
+            let mut stmt = conn.prepare("SELECT path, id, mtime, size, thumb_revision FROM files")
+                .context("read the previous file index")?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?),
+                    IndexedFile {
+                        id: r.get(1)?,
+                        mtime: r.get(2)?,
+                        size: r.get(3)?,
+                        thumb_revision: r.get(4)?,
+                    },
                 ))
             })?;
             for row in rows {
@@ -255,7 +269,7 @@ impl<'a> Scan<'a> {
                 known.insert(path, v);
             }
         }
-        let folders = list_folders(conn)?;
+        let folders = list_folders(conn).context("read indexed folders")?;
         // linked git worktrees whose main checkout is indexed are copies;
         // prune them unless the user switched that off (see worktree.rs)
         let skip_worktrees = crate::db::meta_get(conn, "skip_worktrees")
@@ -334,16 +348,25 @@ impl<'a> Scan<'a> {
         let changed = secs(meta.created()).map_or(mtime, |c| c.max(mtime));
         let size = meta.len() as i64;
         self.seen.insert(path_str.clone());
-        if let Some((_, m, s)) = self.known.get(&path_str) {
-            if *m == mtime && *s == size {
-                return Ok(()); // unchanged
+        let image = is_image(path);
+        if let Some(old) = self.known.get(&path_str) {
+            if old.mtime == mtime && old.size == size {
+                if image && old.thumb_revision < FILE_THUMB_REVISION {
+                    let thumb = image::open(path).ok().and_then(|img| make_thumb(&img, FILE_THUMB_EDGE));
+                    self.conn.execute(
+                        "UPDATE files SET thumb = coalesce(?1, thumb), thumb_revision = ?2
+                         WHERE id = ?3 AND path = ?4 AND mtime = ?5 AND size = ?6 AND thumb_revision < ?2",
+                        params![thumb, FILE_THUMB_REVISION, old.id, path_str, mtime, size],
+                    ).context("refresh file thumbnail")?;
+                }
+                return Ok(());
             }
         }
         let limits = self.limits;
         // every file is indexed by name; content is extracted only for
         // types we understand and only under the size cap. Anything else
         // (binaries, video, oversized files) stays findable by filename.
-        let content = if is_image(path) {
+        let content = if image {
             None // pixels are indexed via SigLIP, not as text
         } else if is_pdf(path) {
             (meta.len() <= limits.doc_bytes)
@@ -370,16 +393,32 @@ impl<'a> Scan<'a> {
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase());
+        let thumb = if image {
+            image::open(path).ok().and_then(|img| make_thumb(&img, FILE_THUMB_EDGE))
+        } else {
+            None
+        };
         self.conn.execute(
-            "INSERT INTO files(folder_id, path, name, ext, size, mtime, content, changed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO files(folder_id, path, name, ext, size, mtime, content, changed, thumb, thumb_revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(path) DO UPDATE SET
                 folder_id = excluded.folder_id,
                 name = excluded.name, ext = excluded.ext,
                 size = excluded.size, mtime = excluded.mtime,
-                content = excluded.content, changed = excluded.changed",
-            params![folder_id, path_str, name, ext, size, mtime, content, changed],
-        )?;
+                thumb = excluded.thumb, thumb_revision = excluded.thumb_revision,
+                content = CASE
+                    WHEN (files.ocr_revision IS NOT NULL OR files.ocr_mtime IS NOT NULL)
+                         AND lower(excluded.ext) IN ('jpg','jpeg','png','webp','bmp','gif','pdf')
+                         AND trim(coalesce(excluded.content, '')) = ''
+                    THEN files.content ELSE excluded.content END,
+                ocr_revision = CASE
+                    WHEN (files.ocr_revision IS NOT NULL OR files.ocr_mtime IS NOT NULL)
+                         AND lower(excluded.ext) IN ('jpg','jpeg','png','webp','bmp','gif','pdf')
+                         AND trim(coalesce(excluded.content, '')) = ''
+                    THEN files.ocr_revision ELSE NULL END,
+                ocr_mtime = NULL, ocr_attempt_revision = NULL, changed = excluded.changed",
+            params![folder_id, path_str, name, ext, size, mtime, content, changed, thumb, FILE_THUMB_REVISION],
+        ).context("upsert indexed file")?;
         self.report.indexed += 1;
         Ok(())
     }
@@ -392,7 +431,7 @@ impl<'a> Scan<'a> {
             .known
             .iter()
             .filter(|(p, _)| !self.seen.contains(p.as_str()) && covered(p))
-            .map(|(_, (id, _, _))| *id)
+            .map(|(_, file)| file.id)
             .collect();
         for id in &stale {
             self.conn.execute("DELETE FROM files WHERE id = ?1", [id])?;
@@ -939,7 +978,7 @@ fn image_doc_hash(path: &str, mtime: i64, size: i64) -> String {
 }
 
 /// Large JPEG preview (bounded by `max` px) of an image file, base64 — the
-/// index only keeps 96px thumbs, so the preview pane re-reads the disk.
+/// preview pane re-reads the disk for more detail than the stored thumbnails.
 pub fn preview_b64_for(path: &Path, max: u32) -> Option<String> {
     use base64::Engine;
     let img = image::open(path).ok()?;
@@ -954,12 +993,12 @@ pub fn preview_b64_for(path: &Path, max: u32) -> Option<String> {
 pub fn thumb_b64_for(path: &Path) -> Option<String> {
     use base64::Engine;
     let img = image::open(path).ok()?;
-    make_thumb(&img).map(|b| base64::engine::general_purpose::STANDARD.encode(b))
+    make_thumb(&img, 96).map(|b| base64::engine::general_purpose::STANDARD.encode(b))
 }
 
-/// 96px JPEG thumbnail bytes; None when encoding fails.
-fn make_thumb(img: &image::DynamicImage) -> Option<Vec<u8>> {
-    let thumb = img.thumbnail(96, 96).to_rgb8();
+/// JPEG thumbnail bytes, bounded by the requested long edge.
+fn make_thumb(img: &image::DynamicImage, edge: u32) -> Option<Vec<u8>> {
+    let thumb = img.thumbnail(edge, edge).to_rgb8();
     let mut out = std::io::Cursor::new(Vec::new());
     thumb
         .write_to(&mut out, image::ImageFormat::Jpeg)
@@ -1082,14 +1121,8 @@ pub fn embed_pending_images(
         if crate::threads::stopping(crate::threads::Model::Image) {
             break; // a reload wants the model; its catch-up pass resumes here
         }
-        // decode once; the same decode feeds both the thumbnail and the model
         match image::open(Path::new(path)) {
             Ok(img) => {
-                let thumb = make_thumb(&img);
-                conn.execute(
-                    "UPDATE files SET thumb = ?2 WHERE id = ?1",
-                    params![id, thumb],
-                )?;
                 match siglip.embed_dynamic(img) {
                     Ok(vec) => put_image_embedding(conn, *id, hash, &vec)?,
                     Err(_) => put_image_embedding(conn, *id, hash, &[])?,
@@ -1120,20 +1153,68 @@ pub fn files_fts_search(
     query: &str,
     limit: usize,
 ) -> Result<Vec<(i64, String)>> {
-    let fts_query = crate::db::build_fts_query(query);
+    Ok(ranked_files_fts_search(conn, query, limit)?
+        .into_iter()
+        .map(|row| (row.id, row.snippet))
+        .collect())
+}
+
+pub(crate) struct FileKeywordHit {
+    pub id: i64,
+    pub snippet: String,
+    pub hebrew_exact: bool,
+}
+
+pub(crate) fn exact_hebrew_file_ids(
+    conn: &Connection,
+    query: &str,
+    ids: &[i64],
+) -> Result<Vec<i64>> {
+    let (_, Some(exact)) = crate::hebrew::file_queries(query) else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn.prepare(
+        "SELECT rowid FROM files_fts WHERE files_fts MATCH ?1
+         AND rowid IN (SELECT value FROM json_each(?2))",
+    )?;
+    let rows = stmt.query_map(params![exact, serde_json::to_string(ids)?], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub(crate) fn ranked_files_fts_search(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<FileKeywordHit>> {
+    let (fts_query, exact) = crate::hebrew::file_queries(query);
     if fts_query.is_empty() {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT rowid, snippet(files_fts, 2, char(1), char(2), '…', 12)
+    let mut stmt = conn.prepare(if exact.is_some() {
+        "WITH exact(id) AS (SELECT rowid FROM files_fts WHERE files_fts MATCH ?3)
+         SELECT files_fts.rowid, snippet(files_fts, 2, char(1), char(2), '…', 12), exact.id IS NOT NULL
+         FROM files_fts LEFT JOIN exact ON exact.id = files_fts.rowid
+         WHERE files_fts MATCH ?1
+         ORDER BY exact.id IS NULL, bm25(files_fts, 8.0, 2.0, 1.0, 0.25) LIMIT ?2"
+    } else {
+        "SELECT rowid, snippet(files_fts, 2, char(1), char(2), '…', 12), 0
          FROM files_fts WHERE files_fts MATCH ?1
-         ORDER BY bm25(files_fts, 8.0, 2.0, 1.0) LIMIT ?2",
-    )?;
+         ORDER BY bm25(files_fts, 8.0, 2.0, 1.0, 0.0) LIMIT ?2"
+    })?;
+    let sql_limit = limit as i64;
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&fts_query, &sql_limit];
+    if let Some(exact) = &exact {
+        args.push(exact);
+    }
     let mut rows = stmt
-        .query_map(params![fts_query, limit as i64], |r| {
+        .query_map(args.as_slice(), |r| {
             // snippet() is NULL when the match is on a NULL-content row (images)
             let snip: Option<String> = r.get(1)?;
-            Ok((r.get::<_, i64>(0)?, snip.unwrap_or_default()))
+            Ok(FileKeywordHit {
+                id: r.get(0)?,
+                snippet: snip.unwrap_or_default(),
+                hebrew_exact: r.get(2)?,
+            })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     // FTS unicode61 lumps a CJK run into one token, so "本地" never matches a
@@ -1141,8 +1222,10 @@ pub fn files_fts_search(
     // supplement in bookmarks.rs). Top up with plain substring matches over
     // name and content; OCR text, which has no word separators at all,
     // depends on this.
-    if rows.len() < limit {
-        let seen: std::collections::HashSet<i64> = rows.iter().map(|(id, _)| *id).collect();
+    // For Hebrew, literal substring matching would bypass the word-boundary
+    // and prefix safeguards (for example לון inside מלון).
+    if exact.is_none() && rows.len() < limit {
+        let seen: std::collections::HashSet<i64> = rows.iter().map(|row| row.id).collect();
         let esc = query
             .replace('\\', "\\\\")
             .replace('%', "\\%")
@@ -1165,7 +1248,11 @@ pub fn files_fts_search(
             if seen.contains(&id) {
                 continue;
             }
-            rows.push((id, substring_snippet(content.as_deref(), query)));
+            rows.push(FileKeywordHit {
+                id,
+                snippet: substring_snippet(content.as_deref(), query),
+                hebrew_exact: false,
+            });
         }
     }
     Ok(rows)
@@ -1751,6 +1838,35 @@ mod tests {
     }
 
     #[test]
+    fn indexing_backfills_sharp_thumbnails_without_resetting_ocr() {
+        let dir = std::env::temp_dir().join(format!("magpie-file-thumb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cover.png");
+        image::RgbImage::new(640, 320).save(&path).unwrap();
+        let conn = crate::db::open_in_memory().unwrap();
+        add_folder(&conn, dir.to_str().unwrap()).unwrap();
+        index_folders(&conn, |_| {}).unwrap();
+        let read_thumb = || -> Vec<u8> {
+            conn.query_row("SELECT thumb FROM files", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(image::load_from_memory(&read_thumb()).unwrap().width(), 384);
+        conn.execute(
+            "UPDATE files SET thumb = NULL, thumb_revision = 0, content = 'recognized', ocr_revision = 'test', ocr_mtime = mtime",
+            [],
+        ).unwrap();
+        index_folders(&conn, |_| {}).unwrap();
+        assert_eq!(image::load_from_memory(&read_thumb()).unwrap().width(), 384);
+        assert_eq!(
+            conn.query_row("SELECT content, ocr_revision, ocr_mtime = mtime FROM files", [], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?))
+            }).unwrap(),
+            ("recognized".into(), "test".into(), true),
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn indexing_records_when_a_file_arrived() {
         let tmp = std::env::temp_dir().join(format!("magpie-changed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1943,6 +2059,34 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(p, content).unwrap();
+    }
+
+    #[test]
+    fn file_index_can_write_after_reopening_the_database() {
+        let dir = std::env::temp_dir().join(format!("magpie-reopen-{}", std::process::id()));
+        let inputs = dir.join("inputs");
+        std::fs::create_dir_all(&inputs).unwrap();
+        write(&inputs, "sample.png", "image bytes");
+        let db_path = dir.join("stars.db");
+        let first = crate::db::open(&db_path).unwrap();
+        first.execute("INSERT INTO folders(path) VALUES (?1)", [inputs.to_string_lossy()]).unwrap();
+        let second = crate::db::open(&db_path).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..20 {
+                        drop(crate::db::open(&db_path).unwrap());
+                    }
+                });
+            }
+            for size in 1..30 {
+                write(&inputs, "sample.png", &"x".repeat(size));
+                index_folders(&second, |_| {}).unwrap();
+            }
+        });
+        assert_eq!(file_count(&first).unwrap(), 1);
+        drop((first, second));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

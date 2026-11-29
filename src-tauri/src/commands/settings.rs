@@ -82,6 +82,10 @@ pub(crate) async fn import_settings(
         if let Ok(Some(lang)) = db::meta_get(&conn, "ui_lang") {
             let _ = refresh_tray_menu(&app, &lang);
         }
+        if imported.iter().any(|key| matches!(*key, "ocr_model" | "ocr_enabled")) {
+            *state.ocr.lock().unwrap() = None;
+            *state.ocr_status.lock().unwrap() = String::new();
+        }
         if let Ok(Some(v)) = db::meta_get(&conn, "ocr_enabled") {
             if v == "1" {
                 spawn_ocr_init(app.clone());
@@ -245,6 +249,7 @@ pub(crate) async fn get_status(state: State<'_, AppState>) -> Result<serde_json:
             .map_err(err_str)?
             .unwrap_or_else(|| magpie_core::ocr::OCR_MODEL_ID.into()),
         "ocr_status": state.ocr_status.lock().unwrap().clone(),
+        "tesseract_path": db::meta_get(&conn, "tesseract_path").map_err(err_str)?.unwrap_or_default(),
         "ocr_pdf": db::meta_get(&conn, "ocr_pdf")
             .map_err(err_str)?
             .map(|v| v == "1")
@@ -289,12 +294,18 @@ pub(crate) async fn set_max_file_mb(
 /// flag, so removing it in the OS's own settings shows up here too.
 #[tauri::command]
 pub(crate) fn get_autostart(app: AppHandle) -> Result<bool, String> {
+    if is_hebrew_local(&app) {
+        return Err("autostart is disabled for Hebrew Local".into());
+    }
     use tauri_plugin_autostart::ManagerExt;
     app.autolaunch().is_enabled().map_err(err_str)
 }
 
 #[tauri::command]
 pub(crate) fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
+    if is_hebrew_local(&app) {
+        return Err("autostart is disabled for Hebrew Local".into());
+    }
     use tauri_plugin_autostart::ManagerExt;
     let al = app.autolaunch();
     if on {

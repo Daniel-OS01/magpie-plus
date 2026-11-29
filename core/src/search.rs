@@ -3,6 +3,7 @@
 use anyhow::Result;
 use rusqlite::Connection;
 use serde::Serialize;
+use std::collections::HashSet;
 
 use crate::db::{self, Repo};
 use crate::embed::dot;
@@ -233,6 +234,20 @@ pub fn search_files(
     scope: LocalScope,
     limit: usize,
 ) -> Result<Vec<crate::files::FileHit>> {
+    Ok(search_files_ranked(conn, store, query, qvec, image_qvec, scope, limit)?.0)
+}
+
+/// Return exact Hebrew match IDs as well, so callers can keep those matches
+/// first when applying further in-tier ranking.
+pub fn search_files_ranked(
+    conn: &Connection,
+    store: &VectorStore,
+    query: &str,
+    qvec: Option<&[f32]>,
+    image_qvec: Option<&[f32]>,
+    scope: LocalScope,
+    limit: usize,
+) -> Result<(Vec<crate::files::FileHit>, HashSet<i64>)> {
     use crate::files;
     // `ext:pdf`, `>10mb`, `7d`, `in:docs` come out of the text first; the
     // caller has already embedded the cleaned text (see search_local)
@@ -242,23 +257,30 @@ pub fn search_files(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     if text.trim().is_empty() {
-        return if filters.is_empty() {
-            files::recent_files(conn, limit)
+        let hits = if filters.is_empty() {
+            files::recent_files(conn, limit)?
         } else {
-            files::files_matching(conn, &filters, now, limit)
+            files::files_matching(conn, &filters, now, limit)?
         };
+        return Ok((hits, HashSet::new()));
     }
     let query = text.as_str();
     // filters sieve the candidates after ranking, so widen the net when any
     // are set or a narrow filter could empty a full page of good matches
     let per_list = if filters.is_empty() { CANDIDATES_PER_LIST } else { CANDIDATES_PER_LIST * 8 };
-    let fts_hits = files::files_fts_search(conn, query, per_list)?;
-    let snippets: std::collections::HashMap<i64, String> = fts_hits
+    let fts_hits = files::ranked_files_fts_search(conn, query, per_list)?;
+    let exact_may_extend_past_limit =
+        fts_hits.len() == per_list && fts_hits.last().is_some_and(|hit| hit.hebrew_exact);
+    let mut hebrew_exact: HashSet<i64> = fts_hits
         .iter()
-        .filter(|(_, s)| s.contains('\u{1}'))
-        .map(|(id, s)| (*id, s.clone()))
+        .filter(|h| h.hebrew_exact)
+        .map(|h| h.id)
         .collect();
-    let fts: Vec<i64> = fts_hits.into_iter().map(|(id, _)| id).collect();
+    let fts: Vec<i64> = fts_hits.iter().map(|h| h.id).collect();
+    let snippets: std::collections::HashMap<i64, String> = fts_hits
+        .into_iter()
+        .filter_map(|h| h.snippet.contains('\u{1}').then_some((h.id, h.snippet)))
+        .collect();
     let mut vecs = Vec::new();
     if let Some(qvec) = qvec {
         // a file ranks by its best chunk. This used to be skipped for the
@@ -272,7 +294,22 @@ pub fn search_files(
             vecs.push(top_similar(&store.images, image_qvec, per_list));
         }
     }
-    let fused = rank_hybrid(fts, vecs);
+    let mut fused = rank_hybrid(fts, vecs);
+    // If the keyword shortlist filled with exact matches, an additional
+    // vector candidate may be exact too. Classify only those candidates.
+    if exact_may_extend_past_limit {
+        let additional: Vec<i64> = fused
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !hebrew_exact.contains(id))
+            .collect();
+        if !additional.is_empty() {
+            hebrew_exact.extend(files::exact_hebrew_file_ids(conn, query, &additional)?);
+        }
+    }
+    if !hebrew_exact.is_empty() {
+        fused.sort_by_key(|(id, _)| !hebrew_exact.contains(id));
+    }
     let scores: std::collections::HashMap<i64, f32> = fused.iter().copied().collect();
     // fetch the full candidate set, filter by scope, then truncate
     let ids: Vec<i64> = fused.iter().map(|(id, _)| *id).collect();
@@ -296,7 +333,7 @@ pub fn search_files(
     for h in &mut hits {
         h.snippet = snippets.get(&h.id).cloned();
     }
-    Ok(hits)
+    Ok((hits, hebrew_exact))
 }
 
 /// Hybrid search over browser bookmarks: title/url/folder FTS + one e5
@@ -642,6 +679,55 @@ mod tests {
         let hits = search_bookmarks(&conn, &store, "bili", None, 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(!hits[0].fuzzy);
+    }
+
+    #[test]
+    fn exact_hebrew_match_survives_semantic_ranking_and_limit() {
+        let conn = crate::db::open_in_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders(path) VALUES ('/p');
+             INSERT INTO files(folder_id, path, name, size, mtime, content) VALUES
+               (1, '/p/a', 'a', 1, 1, 'הבית'),
+               (1, '/p/b', 'b', 1, 1, 'בַּיִת');",
+        )
+        .unwrap();
+        let store = VectorStore {
+            file_chunks: vec![(1, vec![1.0])],
+            ..VectorStore::empty()
+        };
+        let hits = search_files(&conn, &store, "בית", Some(&[1.0]), None, LocalScope::All, 1)
+            .unwrap();
+        assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn hebrew_vector_candidates_outside_the_keyword_shortlist_are_checked_for_exact_matches() {
+        let conn = crate::db::open_in_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders(path) VALUES ('/p');
+             WITH RECURSIVE seq(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM seq WHERE id < 60)
+             INSERT INTO files(id, folder_id, path, name, size, mtime, content)
+             SELECT id, 1, '/p/' || id, 'x', 1, 1, 'בית' FROM seq;
+             INSERT INTO files(id, folder_id, path, name, size, mtime, content)
+             VALUES (61, 1, '/p/prefix', 'prefix', 1, 1, 'הבית');",
+        )
+        .unwrap();
+        let shortlisted: HashSet<_> = crate::files::files_fts_search(&conn, "בית", CANDIDATES_PER_LIST)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let extra_exact = (1..=60).find(|id| !shortlisted.contains(id)).unwrap();
+        let store = VectorStore {
+            file_chunks: vec![(61, vec![1.0]), (extra_exact, vec![0.0])],
+            ..VectorStore::empty()
+        };
+        let (hits, exact) =
+            search_files_ranked(&conn, &store, "בית", Some(&[1.0]), None, LocalScope::All, 100)
+                .unwrap();
+        assert!(exact.contains(&extra_exact));
+        assert!(!exact.contains(&61));
+        assert_eq!(hits.last().unwrap().id, 61);
     }
 
     #[test]

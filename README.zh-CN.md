@@ -1,8 +1,8 @@
-# magpie
+# Magpie Plus
 
 [English](README.md) · [功能介绍](https://dfine.tech/magpie/?lang=zh)
 
-magpie 是一个开源的桌面搜索工具，也可以用来启动应用。按 `Alt+Space` 打开搜索窗口，就能查找指定文件夹里的文件、在 GitHub 收藏的仓库、浏览器里的书签和历史记录，以及之前复制过的内容。
+Magpie Plus 是 [newdee/magpie](https://github.com/newdee/magpie) 的 Windows 优先分支，可用于桌面搜索和启动应用。按 `Alt+Space` 打开搜索窗口，就能查找指定文件夹里的文件、在 GitHub 收藏的仓库、浏览器里的书签和历史记录，以及之前复制过的内容。
 
 文件可以按名字或正文搜索。开启语义搜索后，记得图片里有什么就可以直接描述，也可以拖入一张图找相似图片，或者定位到视频里的某个镜头。索引存在本机，搜索模型也在本机运行。
 
@@ -13,7 +13,11 @@ magpie 是一个开源的桌面搜索工具，也可以用来启动应用。按 
   <sub><a href="https://github.com/newdee/magpie/releases/download/v0.5.3/magpie-demo.mp4">完整演示（含声音）</a> · 60 秒 · 2.4 MB</sub>
 </p>
 
-## 安装和上手
+## Magpie Plus 的 Windows 构建
+
+本分支以 Windows 11 x64 和 WebView2 为目标。请参阅[构建和启动说明](docs/adr/0001-hebrew-ocr-engines.md)。本分支已禁用自动更新。
+
+## 上游 Magpie 下载
 
 在 [GitHub Releases](https://github.com/newdee/magpie/releases) 下载对应的安装包。Windows 提供 NSIS 安装程序，macOS 提供适用于 Apple Silicon 的 DMG，Linux 提供 AppImage、DEB 和 RPM。Linux 版自带微软的 ONNX Runtime，支持 Ubuntu 22.04 及更新版本，以及其他使用 glibc 2.35 或更高版本的发行版。
 
@@ -27,7 +31,7 @@ brew trust --tap newdee/tap
 brew install --cask newdee/tap/magpie
 ```
 
-升级这个 cask 时用完整名称 `brew upgrade newdee/tap/magpie`，也可以用 `brew upgrade --greedy` 升级全部 cask。Homebrew 官方库里还有一个同名应用，运行 `brew upgrade magpie` 可能把本应用换成另一个。也可以直接通过 magpie 更新。
+升级这个 cask 时用完整名称 `brew upgrade newdee/tap/magpie`，也可以用 `brew upgrade --greedy` 升级全部 cask。Homebrew 官方库里还有一个同名应用，运行 `brew upgrade magpie` 可能把本应用换成另一个。上游 Magpie 也提供应用内更新。
 
 1. 从托盘或菜单栏打开 magpie，或按 `Alt+Space`。在「设置 → 本地文件」添加想搜索的文件夹。
 2. 按 `Tab` 在本地、Stars、Web 和剪贴板之间切换。已装应用会出现在「本地」。要搜索收藏的仓库，在设置里连接 GitHub。要找之前复制的内容，先开启剪贴板历史。
@@ -62,7 +66,7 @@ brew install --cask newdee/tap/magpie
 
 **视频。** 开启镜头搜索后，magpie 每秒抽取两帧，用 Rust 实现的直方图比较识别镜头切换，再用 SigLIP 为代表帧生成向量。视频范围同时显示文件名和画面匹配结果。镜头结果带缩略图和时间范围（如 `3:24 – 3:42`）。默认播放器为 VLC、mpv、PotPlayer 或 MPC 时，按 `Enter` 从命中位置播放。
 
-视频解码优先用系统安装的 ffmpeg，缺失时从 magpie 自己的 GitHub Releases 下载静态版。设置可查看 ffmpeg 状态、关闭镜头搜索或调整解码线程和硬件解码。预览优先显示已索引的镜头。镜头索引还没完成时，若本机已有 ffmpeg，会显示一帧画面。预览不会触发下载。[ffmpeg 源码和 GPL 构建](https://ffmpeg.org/download.html)（gyan.dev、evermeet.cx 和 johnvansickle.com）。
+视频解码优先用系统安装的 ffmpeg，缺失时从上游 Magpie 的 ffmpeg 发布资源 下载静态版。设置可查看 ffmpeg 状态、关闭镜头搜索或调整解码线程和硬件解码。预览优先显示已索引的镜头。镜头索引还没完成时，若本机已有 ffmpeg，会显示一帧画面。预览不会触发下载。[ffmpeg 源码和 GPL 构建](https://ffmpeg.org/download.html)（gyan.dev、evermeet.cx 和 johnvansickle.com）。
 
 **OCR。** 在设置中开启「图片文字（OCR）」后，可以搜索图片和视频画面中的中英文，包括截图里的报错、视频字幕、幻灯片和代码。可选 PP-OCRv4（约 15 MB）或识别更准确的 PP-OCRv6 small（约 30 MB）。OCR 和独立的「扫描版 PDF」选项默认关闭。
 
@@ -121,7 +125,7 @@ Adobe 应用的缩写取自对应图标上的字样。应用列表会在唤出�
 - **文件变化。** 监听器在几秒内收到变动，只重读受影响的路径。启动、手动刷新和定期扫描会同步增删改。默认每 30 分钟全量扫描一次，可以调间隔、关闭或点「立即重扫」。
 - **Git worktree。** 已索引主检出目录时，会跳过对应的 linked worktree。如果 worktree 是索引范围内的唯一副本，就照常收录。可在设置中关闭此规则。
 - **CPU 和存储。** 文本、图片和 OCR 模型默认各用最多 4 个 CPU 线程，可设为 1、2、4、8 或所有核心，即时生效。索引保存在用户目录下的 SQLite 文件里。移除目录会一并删除它的文件记录、搜索条目和向量。每个目录和 Stars 索引都可以单独重建。
-- **本机处理。** ONNX 模型下载后可离线运行。浏览器数据来自本地文件，无需浏览器 API 或账号。搜索内容不写入日志。模型下载显示实时进度并支持断点续传。设置里可切换到 `hf-mirror.com`。如果 Hugging Face 和镜像都不可用，会自动从 magpie 自己的 GitHub Releases 下载，ffmpeg 也从这里下载。
+- **本机处理。** ONNX 模型下载后可离线运行。浏览器数据来自本地文件，无需浏览器 API 或账号。搜索内容不写入日志。模型下载显示实时进度并支持断点续传。设置里可切换到 `hf-mirror.com`。如果 Hugging Face 和镜像都不可用，会自动从上游 Magpie 的 ffmpeg 发布资源 下载，ffmpeg 也从这里下载。
 
 ## 搜索框命令
 
@@ -177,7 +181,7 @@ Adobe 应用的缩写取自对应图标上的字样。应用列表会在唤出�
 
 设置可一键导出和导入。导出文件不包含 GitHub 令牌和 MCP 连接凭据。设置中也可以查看模型状态、版本号，以及打开报问题时用到的本地日志。
 
-**更新。** 启动时检查更新，常驻期间每 24 小时检查一次。发现新版本后，托盘图标、设置入口提示和「关于」会出现红点，托盘菜单也会增加更新入口。可在设置中选择安装，更新程序会先验证 minisign 签名，再替换当前版本。
+**更新。** Magpie Plus 已禁用自动更新。请按本分支的构建说明操作，或使用另行批准的 Magpie Plus 版本。
 
 ## 快捷键
 
@@ -240,25 +244,25 @@ Claude Code 做过端到端测试。其他客户端可参考上面的 URL 和请
 
 服务只绑定 `127.0.0.1`，随机选一个端口后沿用。每次请求都需要首次开启时生成的令牌。「换新令牌」会作废旧令牌。服务会拒绝非本机的 `Host` 和浏览器 `Origin`，端口和令牌不会随设置导出。如果终端设置了 `HTTP_PROXY`，请把 `127.0.0.1` 加入 `NO_PROXY`，让客户端直连本机服务。
 
-## 从源码构建
+## 在 Windows 上从源码构建
 
-需要 Rust、Node 和 pnpm，以及 WebView2 或 WebKit 运行时。Windows 11 和 macOS 自带对应的运行时。
+使用 Windows 11 x64、WebView2、Rust MSVC、Node 和 pnpm 11。[构建和启动说明](docs/adr/0001-hebrew-ocr-engines.md)介绍隔离配置、ONNX Runtime 和系统 Tesseract。
 
 ```sh
-pnpm install
-pnpm tauri dev              # 开发
-pnpm tauri build            # 发布构建
-cargo test -p magpie-core   # 核心测试
+pnpm install --frozen-lockfile
+pnpm build
+cargo test --locked --workspace
+pnpm tauri build --no-bundle
 ```
 
-Linux 上先运行一次 `scripts/fetch-onnxruntime.sh`，把微软的 ONNX Runtime 库放到打包目录。开发时用 `ORT_DYLIB_PATH="$PWD/src-tauri/lib/libonnxruntime.so" pnpm tauri dev` 指定库的位置。
+本分支的 CI 构建 Windows 便携版。经批准的发布流程可准备 NSIS 草稿。保留上游 macOS 和 Linux 源码。
 
 ## 架构
 
 | 目录 | 用途 |
 |---|---|
 | `core/` | Rust 库，负责 SQLite 和 FTS5、GitHub 同步、目录索引、浏览器和剪贴板数据、应用列表、e5 和 SigLIP 向量，以及混合排序。 |
-| `src-tauri/` | Tauri 外壳，负责命令、托盘、全局快捷键、窗口、剪贴板监听和更新。 |
+| `src-tauri/` | Tauri 外壳，负责命令、托盘、全局快捷键、窗口和剪贴板监听。 |
 | `src/` | 单窗口 React 界面。 |
 
 向量以做过 L2 归一化的 `f32` BLOB 存在 SQLite 里。搜索在内存中对所有向量计算点积，数万分块时用时低于 15 毫秒，向量检索召回率为 100%。如果索引规模继续扩大，可在同一个数据库文件上使用 `sqlite-vec`。
