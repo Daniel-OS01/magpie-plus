@@ -95,7 +95,8 @@ pub(crate) fn rank_local(
         let vids = search::search_videos_scope(conn, store, query, image_qvec, limit)?;
         return Ok(tag_hits(Vec::new(), vids, false));
     }
-    let mut files = search::search_files(conn, store, query, qvec, image_qvec, scope, limit)?;
+    let (mut files, hebrew_exact) =
+        search::search_files_ranked(conn, store, query, qvec, image_qvec, scope, limit)?;
     if !query.trim().is_empty() {
         let f = magpie_core::frecency::factors(conn, "file", unix_now())?;
         magpie_core::frecency::boost(
@@ -106,8 +107,37 @@ pub(crate) fn rank_local(
             |h| h.score,
             |h, s| h.score = s,
         );
+        if !hebrew_exact.is_empty() {
+            files.sort_by_key(|h| !hebrew_exact.contains(&h.id));
+        }
     }
     Ok(tag_hits(files, Vec::new(), false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_hebrew_exact_matches_rank_above_frequently_opened_prefix_matches() {
+        let conn = db::open_in_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders(path) VALUES ('/p');
+             INSERT INTO files(folder_id, path, name, size, mtime, content) VALUES
+               (1, '/p/prefix', 'prefix', 1, 1, 'הבית'),
+               (1, '/p/exact', 'exact', 1, 1, 'בַּיִת');",
+        )
+        .unwrap();
+        for _ in 0..10 {
+            magpie_core::frecency::record_use(&conn, "file", "/p/prefix", unix_now()).unwrap();
+        }
+        let hits = rank_local(
+            &conn, &VectorStore::empty(), "בית", None, None, search::LocalScope::All, 2,
+        )
+        .unwrap();
+        assert_eq!(hits[0]["name"], "exact");
+        assert_eq!(hits[1]["name"], "prefix");
+    }
 }
 
 /// Tag file/video hits with their kind for the frontend's mixed result list.
@@ -641,6 +671,7 @@ pub(crate) fn start_local_index(app: AppHandle, scope: Scope) -> bool {
                 // the pass may have brought the first images or videos in;
                 // the model's own catch-up then embeds them
                 ensure_image_model(&app);
+                spawn_ocr_index(app.clone());
                 let _ = app.emit("local-done", v);
             }
             Ok(Err(e)) => {

@@ -78,6 +78,9 @@ pub(crate) fn rank_web(
 
 /// Re-read every browser's bookmark and history store and refresh vectors.
 pub(crate) fn spawn_bookmark_sync(app: AppHandle) {
+    if is_hebrew_local(&app) {
+        return;
+    }
     let state = app.state::<AppState>();
     let embedder = state.embedder.clone();
     let db_path = state.db_path.clone();

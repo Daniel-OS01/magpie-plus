@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { check as checkUpdate, type Update } from "@tauri-apps/plugin-updater";
 import {
   BANGS_KEY,
   DEFAULT_BANGS,
@@ -482,6 +481,7 @@ interface Status {
   image_model: string;
   ocr_enabled: boolean;
   ocr_model: string;
+  tesseract_path: string;
   ocr_status: string;
   ocr_pdf: boolean;
   /// 节气 reminders (unset: on in Chinese, off in English)
@@ -583,6 +583,36 @@ function useKeyedState<T>(key: string | null): [T | null, (key: string, value: T
   return [state !== null && key !== null && state.key === key ? state.value : null, set];
 }
 
+const THUMB_SIZES = ["32", "48", "64", "96"] as const;
+const THUMB_FITS = ["cover", "contain"] as const;
+const FILE_ACTIONS = ["open", "reveal"] as const;
+type ResultPrefs = {
+  size: (typeof THUMB_SIZES)[number];
+  fit: (typeof THUMB_FITS)[number];
+  fileAction: (typeof FILE_ACTIONS)[number];
+};
+const DEFAULT_RESULT_PREFS: ResultPrefs = { size: "64", fit: "cover", fileAction: "open" };
+const FILE_ACTION_LABELS = { open: "Open with default app", reveal: "Show in folder" } as const;
+
+function loadResultPrefs(): ResultPrefs {
+  const savedSize = localStorage.getItem("magpie.thumbsize");
+  const savedFit = localStorage.getItem("magpie.thumbfit");
+  const savedAction = localStorage.getItem("magpie.fileaction");
+  return {
+    size: THUMB_SIZES.find((size) => size === savedSize) ?? DEFAULT_RESULT_PREFS.size,
+    fit: THUMB_FITS.find((fit) => fit === savedFit) ?? DEFAULT_RESULT_PREFS.fit,
+    fileAction: FILE_ACTIONS.find((action) => action === savedAction) ?? DEFAULT_RESULT_PREFS.fileAction,
+  };
+}
+
+// Match RUNNABLE_EXTS in commands/actions.rs for the preferred row action.
+// The backend still enforces the guard on every open request.
+function isProgramFile(path: string): boolean {
+  const name = path.split(/[\\/]/).pop() ?? "";
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && /^(exe|com|bat|cmd|msi|ps1|vbs|vbe|js|jse|wsf|scr|lnk|reg|app|command|sh|run|appimage|desktop)$/i.test(name.slice(dot + 1));
+}
+
 /// localStorage keys included in a settings export/import.
 const LOCAL_KEYS = [
   "magpie.bangs",
@@ -595,6 +625,9 @@ const LOCAL_KEYS = [
   "magpie.defaulttab",
   "magpie.tabreset",
   "magpie.theme",
+  "magpie.thumbsize",
+  "magpie.thumbfit",
+  "magpie.fileaction",
   "magpie.lang",
   "magpie.pinyin",
   "magpie.scope",
@@ -1030,16 +1063,6 @@ export default function App() {
   const [lastError, setLastError] = useState<string | null>(null);
   // the error a star sync put on screen, which its next progress may clear
   const syncErrorRef = useRef<string | null>(null);
-  // auto-update: idle -> checking -> available -> downloading -> done|error
-  const [updPhase, setUpdPhase] = useState<
-    "idle" | "checking" | "none" | "available" | "downloading" | "error"
-  >("idle");
-  const [updVersion, setUpdVersion] = useState<string | null>(null);
-  const [updPct, setUpdPct] = useState(0);
-  const [updError, setUpdError] = useState<string | null>(null);
-  const updRef = useRef<Update | null>(null);
-  const updPhaseRef = useRef(updPhase);
-  updPhaseRef.current = updPhase;
   const [folders, setFolders] = useState<FolderInfo[]>([]);
   // set only when list_folders itself fails; an empty list is not a failure
   const [foldersFailed, setFoldersFailed] = useState(false);
@@ -1066,6 +1089,8 @@ export default function App() {
     const saved = localStorage.getItem("magpie.theme") as Theme | null;
     return saved && THEMES.includes(saved) ? saved : "auto";
   });
+  const [resultPrefs, setResultPrefs] = useState(loadResultPrefs);
+  const { size: thumbSize, fit: thumbFit, fileAction } = resultPrefs;
   const [langPref, setLangPref] = useState<LangPref>(loadLangPref);
   const [pinyinOn, setPinyinOn] = useState(
     () => localStorage.getItem("magpie.pinyin") !== "0",
@@ -1214,6 +1239,12 @@ export default function App() {
     }
     localStorage.setItem("magpie.theme", theme);
   }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem("magpie.thumbsize", thumbSize);
+    localStorage.setItem("magpie.thumbfit", thumbFit);
+    localStorage.setItem("magpie.fileaction", fileAction);
+  }, [thumbSize, thumbFit, fileAction]);
 
   // query-box extras: inline calculator, bang web shortcuts, emoji lookup.
   // topRowActive = Enter targets the calc/bang row until the user arrows
@@ -2578,8 +2609,14 @@ export default function App() {
       } else if (hit.kind === "video") {
         // default player with a seek interface starts at the matched shot
         await invoke("play_video", { path: hit.path, tsMs: hit.start_ms });
-      } else {
-        await invoke("open_file", { path: hit.path });
+      } else if (hit.kind === "file") {
+        if (isProgramFile(hit.path)) {
+          await holdOpen(() => invoke("open_file", { path: hit.path }));
+          setLastError(null);
+          setNotice(t("Program file shown in its folder for safety."));
+          return;
+        }
+        await invoke(fileAction === "open" ? "open_path_default" : "open_file", { path: hit.path });
       }
       await finishAction();
     } catch (e) {
@@ -2593,7 +2630,7 @@ export default function App() {
         setLastError(msg);
       }
     }
-  }, [finishAction, refreshResults, runRisky, runScriptHit]);
+  }, [fileAction, finishAction, refreshResults, runRisky, runScriptHit]);
 
   /// What the action menu (Ctrl/Cmd+K) offers for a row. The first entry is
   /// what Enter does on the row itself.
@@ -2659,14 +2696,23 @@ export default function App() {
         },
       });
       switch (hit.kind) {
-        case "file":
-          return [
-            { key: "reveal", label: t("Show in folder"), run: () => openHit(hit) },
-            {
-              key: "open",
-              label: t("Open with default app"),
-              run: () => act(invoke("open_path_default", { path: hit.path }).then(finishAction)),
+        case "file": {
+          const reveal: RowAction = {
+            key: "reveal",
+            label: t(FILE_ACTION_LABELS.reveal),
+            run: () => {
+              invoke("record_hit_use", { kind: "file", key: hit.path }).catch(() => {});
+              return act(invoke("open_file", { path: hit.path }).then(finishAction));
             },
+          };
+          const open: RowAction = {
+            key: "open",
+            label: t(FILE_ACTION_LABELS.open),
+            run: () => act(invoke("open_path_default", { path: hit.path }).then(finishAction)),
+          };
+          const revealFirst = fileAction === "reveal" || isProgramFile(hit.path);
+          return [
+            ...(revealFirst ? [reveal, open] : [open, reveal]),
             editAction(hit.path),
             ...(/\.pdf$/i.test(hit.path)
               ? [
@@ -2713,6 +2759,7 @@ export default function App() {
             ...openElsewhere(hit.path),
             trashAction(hit),
           ];
+        }
         case "video":
           return [
             { key: "play", label: t("Play"), run: () => openHit(hit) },
@@ -2915,7 +2962,7 @@ export default function App() {
           ];
       }
     },
-    [openHit, runRisky, finishAction, refreshResults, editors, revealed, toggleReveal, editAppName, editFile, loadWorkspaces],
+    [fileAction, openHit, runRisky, finishAction, refreshResults, editors, revealed, toggleReveal, editAppName, editFile, loadWorkspaces],
   );
 
   // the add-to-workspace entries any openable row gets: the three most
@@ -3670,74 +3717,6 @@ export default function App() {
     [refreshFolders],
   );
 
-  const doCheckUpdate = useCallback(async (silent: boolean) => {
-    // periodic re-checks must not yank the UI out of an install in progress
-    if (silent && updPhaseRef.current === "downloading") return;
-    setUpdError(null);
-    if (!silent) setUpdPhase("checking");
-    try {
-      const u = await checkUpdate();
-      if (u) {
-        updRef.current = u;
-        setUpdVersion(u.version);
-        setUpdPhase("available");
-      } else if (!silent) {
-        setUpdPhase("none");
-      }
-    } catch (e) {
-      if (!silent) {
-        setUpdPhase("error");
-        setUpdError(String(e));
-      }
-    }
-  }, []);
-
-  const doInstallUpdate = useCallback(async () => {
-    const u = updRef.current;
-    if (!u) return;
-    setUpdPhase("downloading");
-    setUpdPct(0);
-    try {
-      let total = 0;
-      let done = 0;
-      await u.downloadAndInstall((ev) => {
-        if (ev.event === "Started") {
-          total = ev.data.contentLength ?? 0;
-        } else if (ev.event === "Progress") {
-          done += ev.data.chunkLength;
-          if (total > 0) setUpdPct(Math.min(100, Math.round((done * 100) / total)));
-        } else if (ev.event === "Finished") {
-          setUpdPct(100);
-        }
-      });
-      // not plugin-process's relaunch: the backend has to release the
-      // single-instance lock first, or the replacement process quits on startup
-      await invoke("restart_for_update");
-    } catch (e) {
-      setUpdPhase("error");
-      setUpdError(String(e));
-    }
-  }, []);
-
-  // quiet startup check, delayed so it never competes with model init —
-  // then every 24h while resident (the app is a tray dweller; a launch-only
-  // check would miss releases for however long the machine stays up)
-  useEffect(() => {
-    const t = setTimeout(() => doCheckUpdate(true), 15_000);
-    const iv = setInterval(() => doCheckUpdate(true), 24 * 60 * 60 * 1000);
-    return () => {
-      clearTimeout(t);
-      clearInterval(iv);
-    };
-  }, [doCheckUpdate]);
-
-  // mirror the pending update onto the tray: red-dot icon + menu entry
-  useEffect(() => {
-    if (updPhase === "available") {
-      invoke("set_update_badge", { version: updVersion }).catch(() => {});
-    }
-  }, [updPhase, updVersion]);
-
   const rebuildStars = useCallback(async () => {
     setLastError(null);
     try {
@@ -3819,9 +3798,7 @@ export default function App() {
       node: (
         <>
           <Keys keys={[IS_MAC ? "⌘" : "Alt", ","]} /> {t("settings")}
-          {(updPhase === "available" || updPhase === "downloading") && (
-            <i className="upd-dot" title={tf("Version {v} is available.", { v: updVersion ?? "" })} />
-          )}
+
         </>
       ),
     },
@@ -3881,7 +3858,12 @@ export default function App() {
       className={`panel ${showSettings ? "settings-mode" : ""} ${
         paneLaidOut ? "preview-open" : ""
       }`}
-      style={paneCatchingUp ? { minWidth: WINDOW_WIDTH_PREVIEW } : undefined}
+      style={{
+        minWidth: paneCatchingUp ? WINDOW_WIDTH_PREVIEW : undefined,
+        "--thumb-size": `${thumbSize}px`,
+        "--thumb-fit": thumbFit,
+      } as CSSProperties}
+      data-thumb-fit={thumbFit}
       ref={panelRef}
       onKeyDown={onKeyDown}
     >
@@ -4130,9 +4112,7 @@ export default function App() {
               >
                 {t(s.label)}
                 {/* a new version waits: the About page has the update button */}
-                {s.id === "about" && (updPhase === "available" || updPhase === "downloading") && (
-                  <i className="upd-dot" title={tf("Version {v} is available.", { v: updVersion ?? "" })} />
-                )}
+
               </button>
             ))}
           </div>
@@ -4158,6 +4138,66 @@ export default function App() {
                         </button>
                       ))}
                     </div>
+                  </div>
+
+                  <div className="set-row">
+                    <div className="set-label">
+                      <span className="set-name">{t("Thumbnail size")}</span>
+                    </div>
+                    <div className="pill-row" role="group" aria-label={t("Thumbnail size")}>
+                      {THUMB_SIZES.map((size) => (
+                        <button
+                          key={size}
+                          className={`source ${thumbSize === size ? "active" : ""}`}
+                          aria-pressed={thumbSize === size}
+                          onClick={() => setResultPrefs((prefs) => ({ ...prefs, size }))}
+                        >
+                          {size} px
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="set-row">
+                    <div className="set-label">
+                      <span className="set-name">{t("Thumbnail fit")}</span>
+                    </div>
+                    <div className="pill-row" role="group" aria-label={t("Thumbnail fit")}>
+                      {THUMB_FITS.map((fit) => (
+                        <button
+                          key={fit}
+                          className={`source ${thumbFit === fit ? "active" : ""}`}
+                          aria-pressed={thumbFit === fit}
+                          onClick={() => setResultPrefs((prefs) => ({ ...prefs, fit }))}
+                        >
+                          {t(fit === "cover" ? "Cover" : "Contain")}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="set-row">
+                    <div className="set-label">
+                      <span className="set-name">{t("File click or Enter")}</span>
+                    </div>
+                    <div className="pill-row" role="group" aria-label={t("File click or Enter")}>
+                      {FILE_ACTIONS.map((action) => (
+                        <button
+                          key={action}
+                          className={`source ${fileAction === action ? "active" : ""}`}
+                          aria-pressed={fileAction === action}
+                          onClick={() => setResultPrefs((prefs) => ({ ...prefs, fileAction: action }))}
+                        >
+                          {t(FILE_ACTION_LABELS[action])}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="set-row">
+                    <button className="ghost-btn" onClick={() => setResultPrefs(DEFAULT_RESULT_PREFS)}>
+                      {t("Reset result preferences")}
+                    </button>
                   </div>
 
                   <div className="set-row">
@@ -5455,7 +5495,7 @@ export default function App() {
                       <span className="set-name">{t("Image text (OCR)")}</span>
                       <span className="set-desc">
                         {t(
-                          "Reads the text inside indexed images and video frames (screenshots, scans, subtitles) so you can search it — video hits jump to the moment the text appears. Off by default; enabling downloads a small model (~15 MB).",
+                          "Reads text inside indexed images and video frames so you can search it. Video hits jump to the frame where the text appears.",
                         )}
                         {status?.ocr_enabled && status.ocr_status ? (
                           <>
@@ -5485,6 +5525,8 @@ export default function App() {
                       >
                         <option value="pp-ocr-v4">PP-OCRv4 (15 MB)</option>
                         <option value="pp-ocr-v6-small">PP-OCRv6 small (30 MB)</option>
+                        <option value="tesseract">{t("Tesseract (Hebrew + English, system)")}</option>
+                        <option value="rivok-hebrew">{t("Rivok Hebrew (local ONNX)")}</option>
                       </select>
                       {[
                         { label: "off", on: false },
@@ -5510,6 +5552,34 @@ export default function App() {
                       ))}
                     </div>
                   </div>
+
+                  {status?.ocr_model === "tesseract" && (
+                    <form className="set-row" onSubmit={async (event) => {
+                      event.preventDefault();
+                      const path = String(new FormData(event.currentTarget).get("exe") ?? "");
+                      try {
+                        await invoke("set_tesseract_path", { path });
+                        await refreshStatus();
+                      } catch (error) {
+                        setLastError(String(error));
+                      }
+                    }}>
+                      <div className="set-label">
+                        <label className="set-name" htmlFor="tesseract-path">{t("Tesseract executable")}</label>
+                        <span className="set-desc">{t("Leave blank to detect Tesseract automatically. Hebrew and English language data are required.")}</span>
+                      </div>
+                      <div className="pill-row">
+                        <input
+                          key={status.tesseract_path}
+                          id="tesseract-path"
+                          name="exe"
+                          className="set-select"
+                          defaultValue={status.tesseract_path}
+                        />
+                        <button type="submit" className="source">{t("Apply")}</button>
+                      </div>
+                    </form>
+                  )}
 
                   {status?.ocr_enabled && (
                     <div className="set-row">
@@ -6030,33 +6100,9 @@ export default function App() {
                   <div className="set-row">
                     <div className="set-label">
                       <span className="set-name">{t("Updates")}</span>
-                      <span className="set-desc">
-                        {updPhase === "available" || updPhase === "downloading"
-                          ? tf("Version {v} is available.", { v: updVersion ?? "" })
-                          : updPhase === "none"
-                            ? t("You are on the latest version.")
-                            : t("Installed in place; your index and settings are kept.")}
-                      </span>
+                      <span className="set-desc">{t("Automatic updates are disabled for Magpie Plus.")}</span>
                     </div>
-                    {updPhase === "available" ? (
-                      <button className="primary-btn" onClick={doInstallUpdate}>
-                        {t("Update & restart")}
-                      </button>
-                    ) : updPhase === "downloading" ? (
-                      <button className="primary-btn" disabled>
-                        {updPct}%
-                      </button>
-                    ) : (
-                      <button
-                        className="ghost-btn"
-                        onClick={() => doCheckUpdate(false)}
-                        disabled={updPhase === "checking"}
-                      >
-                        {updPhase === "checking" ? t("Checking…") : t("Check now")}
-                      </button>
-                    )}
                   </div>
-                  {updError && <p className="error-line">{updError}</p>}
 
                   <div className="set-row">
                     <div className="set-label">
@@ -6650,8 +6696,8 @@ export default function App() {
                 ) : (
                   <>
                     <div className="row-main">
-                      <span className="row-title">{r.name}</span>
-                      <span className="row-sub">
+                      <span className="row-title" dir="auto">{r.name}</span>
+                      <span className="row-sub" dir="auto">
                         {r.snippet ? renderSnippet(r.snippet) : parentDir(r.path)}
                       </span>
                     </div>
@@ -6937,7 +6983,7 @@ function Welcome({
       <div className="welcome-body" data-tauri-drag-region>
         {step === 0 && (
           <>
-            <p className="welcome-title">{t("Welcome to magpie")}</p>
+            <p className="welcome-title">{t("Welcome to Magpie Plus")}</p>
             <p className="welcome-text">
               {t("One search box for your apps, files, bookmarks, starred repos and clipboard. Everything stays on this computer.")}
             </p>
@@ -7314,10 +7360,25 @@ function PreviewPane({
             </pre>
           )}
         </>
-      ) : hit.kind === "file" && data?.kind === "image" && typeof data.image === "string" ? (
-        <img className="pv-image" src={`data:image/jpeg;base64,${data.image}`} alt="" />
+      ) : hit.kind === "file" && data?.kind === "image" &&
+        (typeof data.image === "string" || (typeof data.text === "string" && data.text)) ? (
+        <>
+          {typeof data.image === "string" && (
+            <img className="pv-image" src={`data:image/jpeg;base64,${data.image}`} alt="" />
+          )}
+          {typeof data.text === "string" && data.text.trim() && (
+            <>
+              <p className="pv-meta">{t("Recognized text")}</p>
+              <pre className="pv-text" dir="auto">
+                {data.clipped_head ? "…\n" : ""}
+                {highlightQuery(data.text, query)}
+                {data.clipped_tail ? "\n…" : ""}
+              </pre>
+            </>
+          )}
+        </>
       ) : hit.kind === "file" && data?.kind === "text" && typeof data.text === "string" ? (
-        <pre className="pv-text">
+        <pre className="pv-text" dir="auto">
           {data.clipped_head ? "… " : ""}
           {highlightQuery(data.text, query)}
           {data.clipped_tail ? " …" : ""}

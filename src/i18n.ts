@@ -284,6 +284,12 @@ const ZH: Record<string, string> = {
   "Reads the text inside indexed images and video frames (screenshots, scans, subtitles) so you can search it — video hits jump to the moment the text appears. Off by default; enabling downloads a small model (~15 MB).":
     "识别已索引图片和视频帧里的文字（截图、扫描件、字幕），让它们可以被搜到——视频命中直接跳到文字出现的时刻。默认关闭；开启后下载一个小模型（约 15 MB）。",
   "OCR model": "OCR 模型",
+  "Recognized text": "识别的文字",
+  "Reads text inside indexed images and video frames so you can search it. Video hits jump to the frame where the text appears.": "读取已索引图片和视频帧中的文字，以便搜索。点击视频结果可跳转到文字所在帧。",
+  "Tesseract (Hebrew + English, system)": "Tesseract（希伯来语和英语，系统安装）",
+  "Rivok Hebrew (local ONNX)": "Rivok 希伯来语（本地 ONNX）",
+  "Tesseract executable": "Tesseract 可执行文件",
+  "Leave blank to detect Tesseract automatically. Hebrew and English language data are required.": "留空将自动查找 Tesseract。需要安装希伯来语和英语语言数据。",
   "Scanned PDFs": "扫描版 PDF",
   "Also read pages of PDFs that have no text layer. Large scans take a while, so this is your call.":
     "同时识别没有文字层的 PDF 页面。大部头扫描件较耗时，开不开由你。",
@@ -321,6 +327,13 @@ const ZH: Record<string, string> = {
   "downloading (~200 MB, first run)…": "下载中（首次约 200 MB）…",
   // settings: appearance & behavior
   Theme: "主题",
+  "Thumbnail size": "缩略图大小",
+  "Thumbnail fit": "缩略图适配",
+  Cover: "裁剪填满",
+  Contain: "完整显示",
+  "File click or Enter": "点击文件或按回车",
+  "Reset result preferences": "重置搜索结果偏好",
+  "Program file shown in its folder for safety.": "为安全起见，已在文件夹中显示程序文件。",
   Language: "语言",
   "Palette and settings text; the tray menu follows.": "浮窗与设置文案；托盘菜单跟随。",
   "Pinyin app matching": "拼音匹配应用",
@@ -540,7 +553,8 @@ const ZH: Record<string, string> = {
     "仅记录在本地，可在剪贴板标签页搜索。密码管理器的机密内容永不记录。",
   off: "关",
   on: "开",
-  "Welcome to magpie": "欢迎使用 magpie",
+  "Automatic updates are disabled for Magpie Plus.": "Magpie Plus 已禁用自动更新。",
+  "Welcome to Magpie Plus": "欢迎使用 Magpie Plus",
   "One search box for your apps, files, bookmarks, starred repos and clipboard. Everything stays on this computer.":
     "一个搜索框，找应用、文件、书签、收藏的仓库和剪贴板。所有东西都只留在这台电脑上。",
   "Open it from anywhere with": "在任何地方按",

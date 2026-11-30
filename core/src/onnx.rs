@@ -1,6 +1,7 @@
 //! Where the ONNX Runtime library comes from.
 //!
-//! Windows and macOS link it into the binary (`ort`'s prebuilt). On Linux that
+//! Standard Windows and macOS builds link it into the binary (`ort`'s prebuilt).
+//! Dynamic Windows builds ship the CPU DLL beside the executable. On Linux the
 //! prebuilt needs glibc 2.38, which leaves out Ubuntu 22.04 and Debian 12, so
 //! there `ort` is built with `load-dynamic` and the bundles ship Microsoft's
 //! own `libonnxruntime.so` (glibc 2.27), fetched by
@@ -10,7 +11,7 @@
 
 /// Load the ONNX Runtime library once. A no-op where it is linked in.
 pub fn ensure_runtime() -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(windows, feature = "dynamic-ort")))]
     {
         use std::sync::OnceLock;
         static LOADED: OnceLock<Result<(), String>> = OnceLock::new();
@@ -28,23 +29,25 @@ pub fn ensure_runtime() -> anyhow::Result<()> {
             .clone()
             .map_err(anyhow::Error::msg)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", all(windows, feature = "dynamic-ort"))))]
     Ok(())
 }
 
-/// In order: `ORT_DYLIB_PATH` (tests, custom installs), then the bundles'
-/// resource folder beside the binary (`/usr/bin/magpie` →
-/// `/usr/lib/magpie/`, the same inside the AppImage), then the binary's own
-/// folder.
-#[cfg(any(target_os = "linux", test))]
+/// Check an explicit development override before the packaged locations.
+#[cfg(any(target_os = "linux", all(windows, feature = "dynamic-ort"), test))]
 fn candidates() -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     if let Some(p) = std::env::var_os("ORT_DYLIB_PATH").filter(|p| !p.is_empty()) {
         out.push(std::path::PathBuf::from(p));
     }
-    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) {
-        out.push(dir.join("../lib/magpie/libonnxruntime.so"));
-        out.push(dir.join("libonnxruntime.so"));
+    if let Ok(exe) = std::env::current_exe() {
+        #[cfg(any(target_os = "linux", all(test, not(windows))))]
+        {
+            out.push(exe.with_file_name("../lib/magpie/libonnxruntime.so"));
+            out.push(exe.with_file_name("libonnxruntime.so"));
+        }
+        #[cfg(windows)]
+        out.push(exe.with_file_name("onnxruntime.dll"));
     }
     out
 }
@@ -52,6 +55,7 @@ fn candidates() -> Vec<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     #[test]
+    #[cfg(not(windows))]
     fn the_bundle_folder_is_looked_in_after_the_override() {
         let c = super::candidates();
         let names: Vec<String> = c.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
@@ -61,5 +65,15 @@ mod tests {
         if std::env::var_os("ORT_DYLIB_PATH").is_some_and(|p| !p.is_empty()) {
             assert_eq!(bundle, 1, "the override comes first");
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_runtime_is_resolved_beside_the_executable() {
+        let candidates = super::candidates();
+        assert_eq!(
+            candidates.last(),
+            Some(&std::env::current_exe().unwrap().with_file_name("onnxruntime.dll"))
+        );
     }
 }

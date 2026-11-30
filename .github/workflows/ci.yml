@@ -6,7 +6,43 @@ on:
   pull_request:
 
 jobs:
+  windows:
+    if: github.repository == 'Daniel-OS01/magpie-plus'
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: ./scripts/stage-windows-runtime.ps1
+      - shell: pwsh
+        run: |
+          $env:ORT_DYLIB_PATH = (Resolve-Path src-tauri/lib/windows-x64/onnxruntime.dll).Path
+          cargo test --locked --workspace --features dynamic-ort
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --workspace --all-targets --features dynamic-ort -- -D warnings
+      - run: pnpm tauri build --no-bundle --config src-tauri/tauri.windows-package.conf.json --features dynamic-ort -- --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: magpie-plus-windows-x64
+          path: |
+            target/release/magpie.exe
+            target/release/onnxruntime.dll
+            target/release/licenses/
+          if-no-files-found: error
+
   test:
+    if: github.repository == 'newdee/magpie'
     # the oldest supported LTS, which the Linux release is built on
     runs-on: ubuntu-22.04
     steps:
@@ -59,6 +95,7 @@ jobs:
   # compiles on the Linux job above; this one builds it and runs the icon
   # reader on a real Mac, on the main thread as the app does
   macos:
+    if: github.repository == 'newdee/magpie'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

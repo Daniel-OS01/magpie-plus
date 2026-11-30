@@ -1,8 +1,8 @@
-# magpie
+# Magpie Plus
 
 [简体中文](README.zh-CN.md) · [Feature tour](https://dfine.tech/magpie/)
 
-magpie is an open-source desktop search tool and app launcher. Press `Alt+Space` to search the folders you've added, find a repository you starred on GitHub, revisit a bookmark or a page from your browser history, or recover something you copied.
+Magpie Plus is a Windows-first fork of [newdee/magpie](https://github.com/newdee/magpie), an open-source desktop search tool and app launcher. Press `Alt+Space` to search the folders you've added, find a repository you starred on GitHub, revisit a bookmark or a page from your browser history, or recover something you copied.
 
 You can search by filename or a phrase from a document. With semantic search enabled, you can also describe a picture, drop one in to find similar images, or look for a particular scene in a video. The index is stored locally and the search models run on your computer.
 
@@ -13,9 +13,13 @@ You can search by filename or a phrase from a document. With semantic search ena
   <sub><a href="https://github.com/newdee/magpie/releases/download/v0.5.3/magpie-demo.mp4">Full demo with sound</a> · 60s · 2.4 MB</sub>
 </p>
 
-## Install and get started
+## Magpie Plus on Windows
 
-Download the Windows NSIS installer, macOS DMG (Apple Silicon), or Linux AppImage, DEB or RPM from [GitHub Releases](https://github.com/newdee/magpie/releases). Linux builds include Microsoft's ONNX Runtime and require Ubuntu 22.04 or later, or another distribution with glibc 2.35 or later.
+The fork targets Windows 11 x64 with WebView2. See the [build and startup guide](docs/adr/0001-hebrew-ocr-engines.md) for local builds, system Tesseract and ONNX Runtime. The fork workflow prepares a Windows NSIS draft only on explicit dispatch from a version tag. Automatic updates are disabled pending a signed fork feed.
+
+## Upstream Magpie downloads
+
+Upstream Magpie installers are available from [newdee/magpie Releases](https://github.com/newdee/magpie/releases). Linux builds include Microsoft's ONNX Runtime and require Ubuntu 22.04 or later, or another distribution with glibc 2.35 or later.
 
 On macOS you can also install with Homebrew. macOS releases have been signed with a Developer ID and notarized since v0.1.24. Folder permissions carry over when you update.
 
@@ -27,7 +31,7 @@ brew trust --tap newdee/tap
 brew install --cask newdee/tap/magpie
 ```
 
-Use `brew upgrade newdee/tap/magpie` to upgrade this cask, or `brew upgrade --greedy` to upgrade all casks. Homebrew also lists a different app under `magpie`. Running `brew upgrade magpie` can replace this app with that one. You can also update from magpie itself.
+Use `brew upgrade newdee/tap/magpie` to upgrade this cask, or `brew upgrade --greedy` to upgrade all casks. Homebrew also lists a different app under `magpie`. Running `brew upgrade magpie` can replace this app with that one. Upstream Magpie also supports its own in-app updates.
 
 1. Open magpie from the tray or menu bar, or press `Alt+Space`. Add the folders you want to search under Settings → Local Files.
 2. Use `Tab` to switch between Local, Stars, Web and Clipboard. Installed apps appear in Local. To add your starred repositories, connect GitHub in Settings. To search old clips, turn on clipboard history.
@@ -62,7 +66,7 @@ With semantic search off, magpie matches keywords and lists videos by filename. 
 
 **Videos.** With shot search enabled, magpie samples frames at 2 fps, detects scene changes in Rust using histograms, and embeds representative frames with SigLIP. In the Videos scope, filename matches and scene matches share a list. A scene result shows a thumbnail and time range such as `3:24 – 3:42`. With VLC, mpv, PotPlayer or MPC as your default player, `Enter` starts playback at that point.
 
-Video decoding uses a system installation of ffmpeg when available. Otherwise magpie downloads a static build from its own GitHub releases. Settings shows the ffmpeg status and lets you disable shot search or limit decoding threads and hardware acceleration. A video preview shows its shots, or one frame while indexing is pending if ffmpeg is already installed. Opening the preview alone does not download ffmpeg. [ffmpeg sources and GPL builds](https://ffmpeg.org/download.html) (gyan.dev, evermeet.cx and johnvansickle.com).
+Video decoding uses a system installation of ffmpeg when available. Otherwise magpie downloads a static build from the upstream Magpie ffmpeg release assets. Settings shows the ffmpeg status and lets you disable shot search or limit decoding threads and hardware acceleration. A video preview shows its shots, or one frame while indexing is pending if ffmpeg is already installed. Opening the preview alone does not download ffmpeg. [ffmpeg sources and GPL builds](https://ffmpeg.org/download.html) (gyan.dev, evermeet.cx and johnvansickle.com).
 
 **OCR.** In Settings, enable Image text (OCR) to search Chinese and English text in images and video scenes, including subtitles, slides and code shown on screen. Choose PP-OCRv4 (about 15 MB) or PP-OCRv6 small (about 30 MB). Both OCR and the additional option for scanned PDFs start off disabled.
 
@@ -177,7 +181,7 @@ Open Settings from the tray to change tab order, the initial tab, launch at logi
 
 Export or import your settings in one step. Exports exclude the GitHub token and MCP credentials. Settings also shows model status, the version, and a link to open local logs for bug reports.
 
-**Updates.** magpie checks at launch and every 24 hours while running. A pending release appears in the tray menu, with a red dot on the tray icon, the settings hint and the About tab. Install from Settings when you're ready. The updater verifies the minisign signature and replaces the app in place.
+**Updates.** Automatic updates are disabled for Magpie Plus. Use the fork build instructions or a separately authorized Magpie Plus release.
 
 ## Keyboard
 
@@ -240,25 +244,25 @@ The server exposes three read-only tools.
 
 The server binds to `127.0.0.1` on a randomly chosen port that it reuses. Requests require the bearer token generated on first enable. New token replaces it and invalidates the old one. Non-local `Host` and browser `Origin` headers are rejected. The port and token are excluded from exports. If your shell uses `HTTP_PROXY`, add `127.0.0.1` to `NO_PROXY` so the client can reach the local server.
 
-## Build from source
+## Build from source on Windows
 
-You'll need Rust, Node with pnpm, and a WebView2 or WebKit runtime. Windows 11 and macOS include the corresponding runtime.
+Use Windows 11 x64, WebView2, Rust MSVC, Node and pnpm 11. See the [Windows build guide](docs/adr/0001-hebrew-ocr-engines.md) for the isolated Tauri profile, ONNX Runtime and system Tesseract.
 
 ```sh
-pnpm install
-pnpm tauri dev              # development
-pnpm tauri build            # release bundle
-cargo test -p magpie-core   # core tests
+pnpm install --frozen-lockfile
+pnpm build
+cargo test --locked --workspace
+pnpm tauri build --no-bundle
 ```
 
-On Linux, run `scripts/fetch-onnxruntime.sh` once to put Microsoft's ONNX Runtime library in the packaging directory. To use it in development, run `ORT_DYLIB_PATH="$PWD/src-tauri/lib/libonnxruntime.so" pnpm tauri dev`.
+Fork CI builds a portable Windows artifact. The authorized release workflow prepares an NSIS draft. Upstream macOS and Linux source remains available.
 
 ## Architecture
 
 | Directory | Role |
 |---|---|
 | `core/` | Rust library for SQLite and FTS5, GitHub sync, directory indexing, browser, clipboard and app sources, e5 and SigLIP embeddings, and hybrid ranking. |
-| `src-tauri/` | Tauri shell for commands, tray, global shortcuts, window, clipboard monitoring and updates. |
+| `src-tauri/` | Tauri shell for commands, tray, global shortcuts, window and clipboard monitoring. |
 | `src/` | Single-window React interface. |
 
 Vectors are L2-normalized `f32` BLOBs in SQLite. Search computes dot products in memory across all vectors, with full recall and less than 15 ms at tens of thousands of chunks. If a larger corpus needs a different approach, the same database file can use `sqlite-vec`.

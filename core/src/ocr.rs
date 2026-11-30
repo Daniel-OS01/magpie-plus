@@ -1,4 +1,4 @@
-//! PP-OCRv4 text extraction (detection + recognition) run directly on ort.
+//! PaddleOCR-family text extraction (detection + recognition) run on ort.
 //!
 //! Two small ONNX models (det ~4.5MB DBNet, rec ~10MB CRNN) from the RapidOCR
 //! distribution; the recognition charset ships inside the rec model's ONNX
@@ -7,25 +7,74 @@
 //! expanded bounding rects — right for screenshots and documents, which is
 //! what a local file index sees.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use image::{DynamicImage, GenericImageView};
 use ndarray::Array4;
 use ort::session::Session;
 use ort::value::Value;
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+#[path = "ocr_rivok_order.rs"]
+mod rivok_order;
+#[path = "ocr_tesseract.rs"]
+pub mod tesseract;
 
 /// Default OCR model (the settings dropdown stores one of [`OCR_MODELS`]).
 pub const OCR_MODEL_ID: &str = "pp-ocr-v4";
 
-/// The selectable engines: (id, human label with download size). Both are
-/// PaddleOCR-family DBNet + CTC models, so one inference path serves both.
+pub enum OcrEngine {
+    Onnx(Box<Ocr>, String),
+    Tesseract(tesseract::Tesseract),
+}
+
+impl OcrEngine {
+    pub fn revision(&self) -> &str {
+        match self {
+            Self::Onnx(_, revision) => revision,
+            Self::Tesseract(engine) => engine.revision(),
+        }
+    }
+
+    pub fn extract_text(&mut self, image: &DynamicImage) -> Result<String> {
+        match self {
+            Self::Onnx(engine, _) => engine.extract_text(image),
+            Self::Tesseract(engine) => engine.extract_text(image),
+        }
+    }
+
+    pub fn extract_text_from_path(&mut self, path: &Path) -> Result<String> {
+        self.extract_text(&image::open(path)?)
+    }
+}
+
+/// The selectable engines: (id, human-readable label).
 pub const OCR_MODELS: &[(&str, &str)] = &[
     ("pp-ocr-v4", "PP-OCRv4 (15 MB)"),
     ("pp-ocr-v6-small", "PP-OCRv6 small (30 MB)"),
+    ("rivok-hebrew", "Rivok Hebrew (local ONNX)"),
+    ("tesseract", "Tesseract (Hebrew + English, system)"),
 ];
 
 const RAPIDOCR_REPO: &str = "SWHL/RapidOCR";
 const OAR_BASE: &str = "https://github.com/GreatV/oar-ocr/releases/download/v0.7.0";
+pub const RIVOK_REVISION: &str = "c6dd2aff0b0adef5e6fc0ea2bdcca392f06b795b";
+const RIVOK_DIR: &str = "manual-ocr-rivok";
+// Rivok/paddleocr-hebrew, at RIVOK_REVISION. SHA-256 values are from the
+// local copies verified against the publisher's md5sums.txt.
+const RIVOK_DET: (&str, &str) = (
+    "word-det/det.onnx",
+    "cc77ca176211d14e31ca6b5323db4fde59640d2661dca80b2735392febdf3cc3",
+);
+const RIVOK_REC: (&str, &str) = (
+    "server-svtrv2/ctc.int8.onnx",
+    "c1121cc6470eefe091cfaa72cd72ee5d257f9adde57badb1bbf54297622830d7",
+);
+const RIVOK_DICT: (&str, &str) = (
+    "charset_v2f.txt",
+    "1bdb9e6baaf155ba0661c1a0687bd84ad2bb140a912e0a7c8e5c10eb496b4766",
+);
 
 /// Everything model-specific: where each file comes from (sources tried in
 /// order — the last is always magpie's own `models-1` mirror) and how the
@@ -91,6 +140,50 @@ pub fn is_known_model(model_id: &str) -> bool {
     OCR_MODELS.iter().any(|(id, _)| *id == model_id)
 }
 
+/// Reject any ONNX model that would require acquiring files during setup.
+/// Tesseract validates its executable and languages separately.
+pub fn require_local_model(cache_dir: &Path, model_id: &str) -> Result<()> {
+    let paths = match model_id {
+        "tesseract" => return Ok(()),
+        "rivok-hebrew" => [RIVOK_DET, RIVOK_REC, RIVOK_DICT]
+            .map(|(local, _)| cache_dir.join(RIVOK_DIR).join(local))
+            .to_vec(),
+        _ => {
+            let spec = model_spec(model_id)?;
+            [Some(&spec.det), Some(&spec.rec), spec.dict.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(|src| cache_dir.join(spec.dir).join(src.local))
+                .collect()
+        }
+    };
+    if let Some(missing) = paths.iter().find(|path| !path.is_file()) {
+        bail!("OCR model file missing: {}", missing.display());
+    }
+    Ok(())
+}
+
+fn verified_rivok_file(dir: &Path, (local, expected): (&str, &str)) -> Result<PathBuf> {
+    let path = dir.join(local);
+    let mut file = std::fs::File::open(&path).with_context(|| {
+        format!("Rivok revision {RIVOK_REVISION}: cannot open {}", path.display())
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        let count = file.read(&mut buffer).with_context(|| format!("read {}", path.display()))?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let actual: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    if actual != expected {
+        bail!("Rivok revision {RIVOK_REVISION}: SHA-256 mismatch for {}", path.display());
+    }
+    Ok(path)
+}
+
 /// Detection input is capped at this edge (multiple of 32), like RapidOCR.
 const DET_MAX_EDGE: u32 = 960;
 const DET_BIN_THRESH: f32 = 0.3;
@@ -105,6 +198,7 @@ pub struct Ocr {
     det: Session,
     rec: Session,
     charset: Vec<String>,
+    word_boxes: bool,
 }
 
 impl Ocr {
@@ -126,6 +220,19 @@ impl Ocr {
         progress: &mut dyn FnMut(String),
     ) -> Result<Self> {
         crate::onnx::ensure_runtime()?;
+        if model_id == "rivok-hebrew" {
+            let dir = cache_dir.join(RIVOK_DIR);
+            let det = verified_rivok_file(&dir, RIVOK_DET)?;
+            let rec = verified_rivok_file(&dir, RIVOK_REC)?;
+            let dict = verified_rivok_file(&dir, RIVOK_DICT)?;
+            progress("loading".into());
+            return Ok(Self {
+                det: load_session(&det, threads)?,
+                rec: load_session(&rec, threads)?,
+                charset: file_charset(&dict)?,
+                word_boxes: true,
+            });
+        }
         let spec = model_spec(model_id)?;
         let manual = cache_dir.join(spec.dir);
         let endpoint = crate::download::hf_endpoint();
@@ -149,21 +256,13 @@ impl Ocr {
             fetch(dict, progress)?;
         }
         progress("loading".into());
-        let session = |local: &str| -> Result<Session> {
-            Ok(Session::builder()?
-                .with_intra_threads(threads)
-                .map_err(|e| anyhow::anyhow!("intra threads: {e}"))?
-                .with_execution_providers([crate::threads::cpu_provider()])
-                .map_err(|e| anyhow::anyhow!("cpu provider: {e}"))?
-                .commit_from_file(manual.join(local))?)
-        };
-        let det = session(spec.det.local)?;
-        let rec = session(spec.rec.local)?;
+        let det = load_session(&manual.join(spec.det.local), threads)?;
+        let rec = load_session(&manual.join(spec.rec.local), threads)?;
         let charset = match &spec.dict {
             Some(dict) => file_charset(&manual.join(dict.local))?,
             None => rec_charset(&rec)?,
         };
-        Ok(Self { det, rec, charset })
+        Ok(Self { det, rec, charset, word_boxes: false })
     }
 
     /// [`Self::extract_text`] for an image file on disk.
@@ -172,21 +271,25 @@ impl Ocr {
         self.extract_text(&img)
     }
 
-    /// Extract the readable text of an image, lines joined with newlines,
-    /// reading order top-to-bottom then left-to-right. Empty string when the
-    /// image contains no confident text.
+    /// Extract the readable text of an image, with lines joined by newlines.
+    /// Rivok groups its word detections into lines and columns and reads them
+    /// in logical order. Empty string when there is no confident text.
     pub fn extract_text(&mut self, img: &DynamicImage) -> Result<String> {
         let boxes = self.detect(img)?;
-        let mut lines: Vec<String> = Vec::new();
+        let mut recognized = Vec::new();
         for b in boxes {
             let crop = img.crop_imm(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
             if let Some(text) = self.recognize(&crop)? {
                 if !text.trim().is_empty() {
-                    lines.push(text);
+                    recognized.push((b, text));
                 }
             }
         }
-        Ok(lines.join("\n"))
+        if self.word_boxes {
+            Ok(rivok_order::reading_order(recognized))
+        } else {
+            Ok(recognized.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n"))
+        }
     }
 
     /// DBNet forward + simplified post-processing. Returns boxes in original
@@ -348,6 +451,16 @@ impl Ocr {
     }
 }
 
+fn load_session(path: &Path, threads: usize) -> Result<Session> {
+    Session::builder()?
+        .with_intra_threads(threads)
+        .map_err(|e| anyhow!("intra threads: {e}"))?
+        .with_execution_providers([crate::threads::cpu_provider()])
+        .map_err(|e| anyhow!("cpu provider: {e}"))?
+        .commit_from_file(path)
+        .with_context(|| format!("load OCR model {}", path.display()))
+}
+
 /// Charset from a PaddleOCR dictionary file: one entry per line (the v6
 /// distribution ships it separately instead of embedding it).
 fn file_charset(path: &Path) -> Result<Vec<String>> {
@@ -378,8 +491,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_listed_model_has_a_resolvable_spec() {
-        for (id, label) in OCR_MODELS {
+    fn stock_models_have_resolvable_specs() {
+        for id in ["pp-ocr-v4", "pp-ocr-v6-small"] {
             assert!(is_known_model(id));
             let spec = model_spec(id).expect("listed model must resolve");
             // release-asset names must be flat (no path separators)
@@ -387,7 +500,6 @@ mod tests {
             {
                 assert!(!src.local.contains('/'), "{id}: {}", src.local);
             }
-            assert!(label.contains("MB"), "label should show the download size");
         }
         assert!(is_known_model(OCR_MODEL_ID), "default must be listed");
         assert!(model_spec("nope").is_err());
@@ -397,12 +509,36 @@ mod tests {
     #[test]
     fn model_cache_dirs_are_distinct() {
         // switching models must never mix files in one cache directory
-        let dirs: Vec<&str> = OCR_MODELS
-            .iter()
-            .map(|(id, _)| model_spec(id).unwrap().dir)
-            .collect();
+        let dirs = [
+            model_spec("pp-ocr-v4").unwrap().dir,
+            model_spec("pp-ocr-v6-small").unwrap().dir,
+            RIVOK_DIR,
+        ];
         let unique: std::collections::HashSet<&&str> = dirs.iter().collect();
         assert_eq!(unique.len(), dirs.len());
+    }
+
+    #[test]
+    fn missing_rivok_models_name_the_expected_file() {
+        let err = require_local_model(Path::new(""), "rivok-hebrew").unwrap_err();
+        assert!(err.to_string().contains(RIVOK_DET.0));
+    }
+
+    #[test]
+    fn rivok_manifest_rejects_changed_bytes() -> Result<()> {
+        let pending = std::env::temp_dir().join(format!("magpie-rivok-hash-{}", std::process::id()));
+        std::fs::create_dir(&pending)?;
+        let path = pending.join(RIVOK_DICT.0);
+        let check = std::fs::write(&path, b"synthetic data")
+            .map(|()| verified_rivok_file(&pending, RIVOK_DICT));
+        if path.is_file() {
+            std::fs::remove_file(&path)?;
+        }
+        std::fs::remove_dir(&pending)?;
+        let err = check?.expect_err("changed dictionary must be rejected");
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+        assert!(err.to_string().contains(RIVOK_REVISION));
+        Ok(())
     }
 }
 

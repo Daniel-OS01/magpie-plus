@@ -36,6 +36,24 @@ pub(crate) async fn set_hf_endpoint(
     Ok(())
 }
 
+/// Set by a local user action only. Settings imports cannot select a program.
+#[tauri::command(async)]
+pub(crate) fn set_tesseract_path(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    let conn = db::open(&state.db_path).map_err(err_str)?;
+    db::meta_set(&conn, "tesseract_path", path.trim()).map_err(err_str)?;
+    if db::meta_get(&conn, "ocr_model").map_err(err_str)?.as_deref() == Some("tesseract")
+        && db::meta_get(&conn, "ocr_enabled").map_err(err_str)?.as_deref() == Some("1")
+    {
+        *state.ocr.lock().unwrap() = None;
+        spawn_ocr_init(app);
+    }
+    Ok(())
+}
+
 /// Background pass: shot-detect + embed every new/changed video in the
 /// indexed folders. Needs the image model; holds its lock per video (search
 /// degrades to "busy indexing" exactly like bulk image embedding does).
@@ -272,6 +290,14 @@ pub(crate) fn apply_semantic(app: &AppHandle, enabled: bool) {
 
 /// Load the embedding model in the background, then embed anything pending.
 pub(crate) fn spawn_model_init(app: AppHandle) {
+    if is_hebrew_local(&app)
+        && std::env::var("MAGPIE_HEBREW_LOCAL_TEXT_SEMANTIC").as_deref() != Ok("1")
+    {
+        let state = app.state::<AppState>();
+        *state.model_status.lock().unwrap() = MODEL_OFF.into();
+        let _ = app.emit("model-status", MODEL_OFF);
+        return;
+    }
     let state = app.state::<AppState>();
     if !models_allowed(&state) {
         let s = blocked_status(&state);
@@ -419,6 +445,7 @@ pub(crate) fn spawn_model_init(app: AppHandle) {
 pub(crate) fn spawn_ocr_init(app: AppHandle) {
     let state = app.state::<AppState>();
     if state.ocr_initing.swap(true, Ordering::SeqCst) {
+        state.ocr_reinit.store(true, Ordering::SeqCst);
         return;
     }
     let ocr = state.ocr.clone();
@@ -426,11 +453,8 @@ pub(crate) fn spawn_ocr_init(app: AppHandle) {
     let model_dir = state.model_dir.clone();
     let initing = state.ocr_initing.clone();
     let reinit = state.ocr_reinit.clone();
-    let model_id = db::open(&state.db_path)
-        .ok()
-        .and_then(|c| db::meta_get(&c, "ocr_model").ok().flatten())
-        .filter(|m| magpie_core::ocr::is_known_model(m))
-        .unwrap_or_else(|| magpie_core::ocr::OCR_MODEL_ID.into());
+    let db_path = state.db_path.clone();
+    let local_only = is_hebrew_local(&app);
     let threads = index_threads(&state.db_path);
     tauri::async_runtime::spawn(async move {
         *status.lock().unwrap() = "loading".into();
@@ -438,15 +462,32 @@ pub(crate) fn spawn_ocr_init(app: AppHandle) {
             let model_dir = model_dir.clone();
             let status = status.clone();
             let app = app.clone();
-            move || {
+            move || -> Result<OcrEngine> {
+                use magpie_core::ocr;
+                let conn = db::open(&db_path)?;
+                let model_id = db::meta_get(&conn, "ocr_model")?
+                    .unwrap_or_else(|| ocr::OCR_MODEL_ID.into());
+                if model_id == "tesseract" {
+                    let path = db::meta_get(&conn, "tesseract_path")?.unwrap_or_default();
+                    return ocr::tesseract::Tesseract::new(&path).map(OcrEngine::Tesseract);
+                }
+                if local_only {
+                    ocr::require_local_model(&model_dir, &model_id)?;
+                }
                 let mut last = String::new();
-                magpie_core::ocr::Ocr::new_with_model(&model_dir, &model_id, threads, &mut |msg| {
+                let engine = ocr::Ocr::new_with_model(&model_dir, &model_id, threads, &mut |msg| {
                     if msg != last {
                         last = msg.clone();
                         *status.lock().unwrap() = msg.clone();
                         let _ = app.emit("model-status", msg);
                     }
-                })
+                })?;
+                let revision = if model_id == "rivok-hebrew" {
+                    format!("{model_id}:1:{}", ocr::RIVOK_REVISION)
+                } else {
+                    format!("{model_id}:1")
+                };
+                Ok(OcrEngine::Onnx(Box::new(engine), revision))
             }
         })
         .await;
@@ -454,7 +495,8 @@ pub(crate) fn spawn_ocr_init(app: AppHandle) {
             Ok(Ok(engine)) => {
                 // the user may have toggled OCR off while the download ran;
                 // installing the engine anyway would keep extracting forever
-                let still_on = {
+                let mut slot = ocr.lock().unwrap();
+                let still_on = !reinit.load(Ordering::SeqCst) && {
                     let state = app.state::<AppState>();
                     db::open(&state.db_path)
                         .ok()
@@ -463,10 +505,9 @@ pub(crate) fn spawn_ocr_init(app: AppHandle) {
                         .unwrap_or(false)
                 };
                 if still_on {
-                    *ocr.lock().unwrap() = Some(engine);
+                    *slot = Some(engine);
                     *status.lock().unwrap() = "ready".into();
                     log::info!("ocr engine ready");
-                    spawn_ocr_index(app.clone());
                 } else {
                     *status.lock().unwrap() = String::new();
                 }
@@ -484,13 +525,50 @@ pub(crate) fn spawn_ocr_init(app: AppHandle) {
         // a load-time setting changed while this load ran: once more
         if reinit.swap(false, Ordering::SeqCst) {
             spawn_ocr_init(app.clone());
+        } else if ocr.lock().unwrap().is_some() {
+            spawn_ocr_index(app.clone());
         }
+        let _ = app.emit("model-status", "ocr");
     });
 }
 
-/// Extract text from indexed images that OCR hasn't seen yet (or whose file
-/// changed since). Updates `files.content`, which flows into FTS via the
-/// existing triggers and into the e5 space on the next embed pass.
+fn ocr_result(result: Result<String>, row_id: i64) -> Option<String> {
+    match result {
+        Ok(text) if !text.trim().is_empty() => Some(text),
+        Ok(_) => None,
+        Err(error) => {
+            log::warn!("OCR row {row_id}: {error}");
+            None
+        }
+    }
+}
+
+fn extract_pdf_ocr(engine: &mut OcrEngine, path: &Path) -> Result<String> {
+    let Some((pages, native)) = files::pdf_ocr_plan(path) else {
+        return Ok(String::new());
+    };
+    if pages.is_empty() {
+        return Ok(String::new());
+    }
+    let images = files::pdf_page_images(path, &pages, 50);
+    if images.len() != pages.len().min(50) {
+        anyhow::bail!("could not extract all scheduled scan images");
+    }
+    let mut parts = Vec::new();
+    for image in images {
+        let text = engine.extract_text(&image)?;
+        if !text.trim().is_empty() {
+            parts.push(text);
+        }
+    }
+    if parts.is_empty() {
+        return Ok(String::new());
+    }
+    parts.insert(0, native);
+    Ok(parts.join("\n").chars().take(2_000_000).collect())
+}
+
+/// Resume extraction in bounded batches and keep successful text on failure.
 pub(crate) fn spawn_ocr_index(app: AppHandle) {
     let state = app.state::<AppState>();
     if state.ocr_indexing.swap(true, Ordering::SeqCst) {
@@ -502,140 +580,100 @@ pub(crate) fn spawn_ocr_index(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let worked = tokio::task::spawn_blocking(move || -> Result<usize> {
             let conn = db::open(&db_path)?;
-            let exts = "'jpg','jpeg','png','webp','bmp','gif'";
-            let pending: Vec<(i64, String, i64)> = {
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT id, path, mtime FROM files
-                     WHERE lower(ext) IN ({exts})
-                       AND (ocr_mtime IS NULL OR ocr_mtime != mtime)"
-                ))?;
-                let rows = stmt.query_map([], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
-                })?;
-                rows.collect::<magpie_core::rusqlite::Result<Vec<_>>>()?
+            use magpie_core::rusqlite::params;
+
+            let Some(revision) = ocr.lock().unwrap().as_ref().map(|e| e.revision().to_owned()) else {
+                return Ok(0);
             };
-            let mut done = 0usize;
-            for (id, path, mtime) in pending {
-                // engine gone (setting turned off) — stop quietly
-                let text = match ocr.lock().unwrap().as_mut() {
-                    Some(engine) => {
-                        match engine.extract_text_from_path(std::path::Path::new(&path)) {
-                            Ok(t) => t,
-                            Err(e) => {
-                                // unreadable file or inference error: log,
-                                // mark attempted, move on
-                                log::warn!("ocr {path}: {e}");
-                                String::new()
-                            }
-                        }
-                    }
-                    None => return Ok(done),
-                };
-                if text.trim().is_empty() {
-                    // nothing readable: only record the attempt
-                    conn.execute(
-                        "UPDATE files SET ocr_mtime = ?2 WHERE id = ?1",
-                        magpie_core::rusqlite::params![id, mtime],
-                    )?;
-                } else {
-                    conn.execute(
-                        "UPDATE files SET content = ?2, ocr_mtime = ?3 WHERE id = ?1",
-                        magpie_core::rusqlite::params![id, text, mtime],
-                    )?;
-                }
-                done += 1;
-            }
-            // scanned PDFs, only when the user opted in (large scans are
-            // slow): pdf-inspector routes which pages need OCR, we pull each
-            // such page's embedded scan image and read it. Native text-layer
-            // markdown and OCR text land in `content` together.
-            let pdf_on = db::meta_get(&conn, "ocr_pdf")
-                .ok()
-                .flatten()
-                .map(|v| v == "1")
-                .unwrap_or(false);
-            if pdf_on {
-                let pdfs: Vec<(i64, String, i64)> = {
+            let mut done = 0;
+            let pdf_on = db::meta_get(&conn, "ocr_pdf")?.as_deref() == Some("1");
+            loop {
+                let pending = {
                     let mut stmt = conn.prepare(
-                        "SELECT id, path, mtime FROM files
-                         WHERE lower(ext) = 'pdf'
-                           AND (ocr_mtime IS NULL OR ocr_mtime != mtime)",
+                        "SELECT id, path, mtime, lower(ext), size FROM files
+                         WHERE (lower(ext) IN ('jpg','jpeg','png','webp','bmp','gif')
+                                OR (?2 AND lower(ext) = 'pdf'))
+                           AND (ocr_mtime IS NOT mtime OR ocr_attempt_revision IS NOT ?1)
+                         ORDER BY id LIMIT 32",
                     )?;
-                    let rows = stmt.query_map([], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+                    let rows = stmt.query_map(params![revision, pdf_on], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?))
                     })?;
                     rows.collect::<magpie_core::rusqlite::Result<Vec<_>>>()?
                 };
-                for (id, path, mtime) in pdfs {
-                    let text = match ocr.lock().unwrap().as_mut() {
-                        Some(engine) => {
-                            let p = std::path::Path::new(&path);
-                            match files::pdf_ocr_plan(p) {
-                                Some((pages, native)) if !pages.is_empty() => {
-                                    let mut parts = vec![native];
-                                    for img in files::pdf_page_images(p, &pages, 50) {
-                                        match engine.extract_text(&img) {
-                                            Ok(t) if !t.trim().is_empty() => parts.push(t),
-                                            Ok(_) => {}
-                                            Err(e) => log::warn!("pdf ocr {path}: {e}"),
-                                        }
-                                    }
-                                    parts.join("\n").chars().take(2_000_000).collect()
-                                }
-                                // text-layer PDF or unreadable: nothing to add
-                                _ => String::new(),
-                            }
-                        }
-                        None => return Ok(done),
+                if pending.is_empty() {
+                    break;
+                }
+                for (id, path, mtime, ext, size) in pending {
+                    let mut guard = ocr.lock().unwrap();
+                    let Some(engine) = guard.as_mut().filter(|e| e.revision() == revision) else {
+                        return Ok(done);
                     };
-                    if text.trim().is_empty() {
-                        conn.execute(
-                            "UPDATE files SET ocr_mtime = ?2 WHERE id = ?1",
-                            magpie_core::rusqlite::params![id, mtime],
-                        )?;
+                    let path = Path::new(&path);
+                    let result = if ext == "pdf" {
+                        extract_pdf_ocr(engine, path)
                     } else {
-                        conn.execute(
-                            "UPDATE files SET content = ?2, ocr_mtime = ?3 WHERE id = ?1",
-                            magpie_core::rusqlite::params![id, text, mtime],
-                        )?;
-                    }
+                        engine.extract_text_from_path(path)
+                    };
+                    let text = ocr_result(result, id);
+                    conn.execute(
+                        "UPDATE files SET content = coalesce(?4, content), ocr_mtime = ?2,
+                             ocr_attempt_revision = ?3,
+                             ocr_revision = CASE WHEN ?4 IS NULL THEN ocr_revision ELSE ?3 END
+                         WHERE id = ?1 AND mtime = ?2 AND path = ?5 AND size = ?6",
+                        params![id, mtime, revision, text, path.to_string_lossy(), size],
+                    )?;
                     done += 1;
                 }
             }
-            // then video shots: re-grab each unprocessed shot's frame at OCR
-            // resolution (960px — the stored thumbs are 96px) and read it
+
             let decode = decode_opts_from_meta(&conn);
             loop {
-                let batch = magpie_core::videos::pending_ocr_shots(&conn, 64)?;
+                let batch = {
+                    let mut stmt = conn.prepare(
+                        "SELECT s.id, f.path, f.mtime, s.ts_ms FROM video_shots s
+                         JOIN files f ON f.id = s.file_id
+                         WHERE s.ocr_attempt_revision IS NOT ?1
+                         ORDER BY s.id LIMIT 32",
+                    )?;
+                    let rows = stmt.query_map([&revision], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+                    })?;
+                    rows.collect::<magpie_core::rusqlite::Result<Vec<_>>>()?
+                };
                 if batch.is_empty() {
                     break;
                 }
-                for (shot_id, path, ts_ms) in batch {
-                    let text = match ocr.lock().unwrap().as_mut() {
-                        Some(engine) => {
-                            match magpie_core::videos::frame_at_sized(&path, ts_ms, decode, 960)
-                                .and_then(|img| engine.extract_text(&img))
-                            {
-                                Ok(t) => t,
-                                Err(e) => {
-                                    log::warn!("shot ocr {path}@{ts_ms}ms: {e}");
-                                    String::new() // mark attempted, move on
-                                }
-                            }
-                        }
-                        None => return Ok(done),
+                for (id, path, mtime, ts_ms) in batch {
+                    let mut guard = ocr.lock().unwrap();
+                    let Some(engine) = guard.as_mut().filter(|e| e.revision() == revision) else {
+                        return Ok(done);
                     };
-                    magpie_core::videos::set_shot_ocr(&conn, shot_id, &text)?;
+                    let result = magpie_core::videos::frame_at_sized(&path, ts_ms, decode, 960)
+                        .and_then(|img| engine.extract_text(&img));
+                    let text = ocr_result(result, id);
+                    conn.execute(
+                        "UPDATE video_shots SET ocr_text = coalesce(?3, ocr_text),
+                             ocr_attempt_revision = ?2,
+                             ocr_revision = CASE WHEN ?3 IS NULL THEN ocr_revision ELSE ?2 END
+                         WHERE id = ?1 AND ts_ms = ?4 AND EXISTS (
+                             SELECT 1 FROM files WHERE id = file_id AND path = ?5 AND mtime = ?6
+                         )",
+                        params![id, revision, text, ts_ms, path, mtime],
+                    )?;
                     done += 1;
                 }
             }
             Ok(done)
         })
         .await;
-        if let Ok(Ok(n)) = worked {
-            if n > 0 {
-                log::info!("ocr pass extracted text for {n} image(s)");
-            }
+        match worked {
+            Ok(Ok(n)) if n > 0 => log::info!("OCR attempted {n} rows"),
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => log::warn!("OCR pass failed: {error}"),
+            Err(error) => log::error!("OCR worker panicked: {error}"),
         }
         indexing.store(false, Ordering::SeqCst);
     });
@@ -667,6 +705,11 @@ pub(crate) fn ensure_image_model(app: &AppHandle) -> bool {
 
 /// Load SigLIP in the background, then embed any images that are waiting.
 pub(crate) fn spawn_siglip_init(app: AppHandle) {
+    if is_hebrew_local(&app) {
+        let state = app.state::<AppState>();
+        *state.siglip_status.lock().unwrap() = MODEL_OFF.into();
+        return;
+    }
     let state = app.state::<AppState>();
     if !models_allowed(&state) {
         // off, undecided or freed: idle, so ensure_image_model can bring it
@@ -828,7 +871,7 @@ pub(crate) fn set_ocr_pdf(app: AppHandle, state: State<'_, AppState>, enabled: b
 /// Toggle OCR text extraction for indexed images. Turning it on downloads
 /// the models (first run) and sweeps pending images; turning it off drops
 /// the engine — extracted text stays searchable until a folder rebuild.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn set_ocr(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -839,8 +882,10 @@ pub(crate) fn set_ocr(
         return Err(format!("unknown OCR model {model:?}"));
     }
     let conn = db::open(&state.db_path).map_err(err_str)?;
-    db::meta_set(&conn, "ocr_enabled", if enabled { "1" } else { "0" }).map_err(err_str)?;
-    db::meta_set(&conn, "ocr_model", &model).map_err(err_str)?;
+    let tx = db::write_tx(&conn).map_err(err_str)?;
+    db::meta_set(&tx, "ocr_enabled", if enabled { "1" } else { "0" }).map_err(err_str)?;
+    db::meta_set(&tx, "ocr_model", &model).map_err(err_str)?;
+    tx.commit().map_err(err_str)?;
     if enabled {
         // drop any loaded engine first: the model may have changed, and the
         // index worker must not keep extracting with the old one meanwhile

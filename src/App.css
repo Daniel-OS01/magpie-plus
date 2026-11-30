@@ -414,12 +414,16 @@ input.query:active {
 }
 
 .thumb {
-  width: 32px;
-  height: 32px;
-  object-fit: cover;
+  width: var(--thumb-size, 64px);
+  height: var(--thumb-size, 64px);
+  object-fit: var(--thumb-fit, cover);
   border-radius: 6px;
   flex-shrink: 0;
   border: 1px solid var(--border);
+}
+
+[data-thumb-fit="contain"] .thumb {
+  background: var(--border);
 }
 
 .img-chip {
@@ -1777,6 +1781,7 @@ kbd.keys {
   word-break: break-all;
 }
 .pv-text {
+  unicode-bidi: plaintext;
   font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1.55;
