@@ -32,14 +32,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked --workspace --all-targets --features dynamic-ort -- -D warnings
       - run: pnpm tauri build --no-bundle --config src-tauri/tauri.windows-package.conf.json --features dynamic-ort -- --locked
+      - run: ./scripts/package-windows-artifacts.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: magpie-plus-windows-x64
-          path: |
-            target/release/magpie.exe
-            target/release/onnxruntime.dll
-            target/release/licenses/
+          path: target/windows-artifacts/
           if-no-files-found: error
+          compression-level: 0
 
   test:
     if: github.repository == 'newdee/magpie'
