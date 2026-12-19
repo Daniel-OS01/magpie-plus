@@ -549,27 +549,23 @@ pub(crate) fn spawn_model_init(app: AppHandle) {
                     // minutes of work on a first launch (browser history):
                     // done in rounds that give the model to a waiting pass
                     run_yielding(magpie_core::threads::Model::Text, || {
-                        let mut guard = embedder.lock().unwrap();
+                        // a running file embed worker hands the model over
+                        let mut guard = lock_model(&embedder, magpie_core::threads::Model::Text);
                         let Some(e) = guard.as_mut() else { return Ok(0) };
                         let repos = sync::embed_pending(&conn, e, |p| {
                             let _ = app2.emit("sync-progress", &p);
                         })?;
-                        let files_n = files::embed_pending_files(&conn, e, |done, total| {
-                            if total > 0 {
-                                let _ = app2.emit(
-                                    "local-progress",
-                                    json!({ "stage": "embed", "done": done, "total": total }),
-                                );
-                            }
-                        })?;
                         let bm = bookmarks::embed_pending_bookmarks(&conn, e, |_, _| {})?;
                         let hi = history::embed_pending_history(&conn, e, |_, _| {})?;
                         let cl = clips::embed_pending_clips(&conn, e, |_, _| {})?;
-                        Ok(repos + files_n + bm + hi + cl)
+                        Ok(repos + bm + hi + cl)
                     })
                 })
                 .await;
                 reload_store(&db_path, &store);
+                // files last, on their own worker: a first index of a big
+                // folder is hours of work, and the rest must not wait on it
+                spawn_file_embed(app.clone());
                 // close out any progress state the catch-up opened; without
                 // these the UI spinner never stops
                 let _ = app.emit("sync-done", json!({ "catchup": true }));
@@ -905,22 +901,7 @@ pub(crate) fn spawn_ocr_index(app: AppHandle) {
         .await;
         if matches!(worked, Ok(Ok(n)) if n > 0) {
             let _ = app.emit("local-done", json!({ "ocr": true }));
-            let state = app.state::<AppState>();
-            let path = state.db_path.clone();
-            let store = state.store.clone();
-            let embedder = state.embedder.clone();
-            tokio::task::spawn_blocking(move || {
-                let result = run_yielding(magpie_core::threads::Model::Text, || {
-                    let mut model = embedder.lock().unwrap();
-                    let Some(model) = model.as_mut() else { return Ok(0) };
-                    let conn = db::open(&path)?;
-                    files::embed_pending_files(&conn, model, |_, _| {})
-                });
-                if let Err(error) = result {
-                    log::warn!("OCR text embedding pass failed: {error}");
-                }
-                reload_store(&path, &store);
-            });
+            spawn_file_embed(app.clone());
         }
         match worked {
             Ok(Ok(n)) if n > 0 => log::info!("OCR attempted {n} rows"),

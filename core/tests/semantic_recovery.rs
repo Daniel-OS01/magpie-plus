@@ -21,8 +21,8 @@ fn rebuild_missing_vectors_without_rescanning() -> Result<()> {
     conn.execute("UPDATE files SET content = 'בדיקה', text_embed_dirty = 0", [])?;
     let text = models::selected_text(&conn)?;
     let mut encoder = Embedder::load(&cache, text, 2, false, &mut |_| {}, &|| false)?;
-    ensure!(files::embed_pending_files(&conn, &mut encoder, |_, _| {})? == 1);
-    ensure!(files::embed_pending_files(&conn, &mut encoder, |_, _| {})? == 0);
+    ensure!(files::embed_pending_files(&conn, &mut encoder, |_, _| {}, || {})? == 1);
+    ensure!(files::embed_pending_files(&conn, &mut encoder, |_, _| {}, || {})? == 0);
     drop(encoder);
 
     let spec = models::selected_image(&conn)?;

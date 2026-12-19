@@ -77,7 +77,7 @@ fn verify_hebrew_image_search(root: &std::path::Path) -> Result<()> {
         rss_mib(),
     );
     ensure!(store.images.len() == 3);
-    for vector in store.images.iter().map(|(_, vec)| vec).chain(std::iter::once(&query)) {
+    for vector in files::all_image_embeddings(&conn, magpie_core::models::selected_image(&conn)?.namespace)?.iter().map(|(_, vec)| vec).chain(std::iter::once(&query)) {
         ensure!(vector.len() == 768 && vector.iter().all(|x| x.is_finite()));
         ensure!(dot(vector, vector) > 0.99);
     }
