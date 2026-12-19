@@ -283,7 +283,7 @@ impl Siglip {
 
     /// Embed one image file. L2-normalized. Errors on unreadable/corrupt files.
     pub fn embed_image(&mut self, path: &Path) -> Result<Vec<f32>> {
-        let img = image::open(path)?;
+        let img = crate::files::open_image(path)?;
         self.embed_dynamic(img)
     }
 

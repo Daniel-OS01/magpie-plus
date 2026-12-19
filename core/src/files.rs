@@ -527,7 +527,7 @@ impl<'a> Scan<'a> {
         if let Some(old) = self.known.get(&path_str) {
             if old.mtime == mtime && old.size == size {
                 if image && old.thumb_revision < FILE_THUMB_REVISION {
-                    let thumb = image::open(path).ok().and_then(|img| make_thumb(&img, FILE_THUMB_EDGE));
+                    let thumb = open_image(path).ok().and_then(|img| make_thumb(&img, FILE_THUMB_EDGE));
                     self.conn.execute(
                         "UPDATE files SET thumb = coalesce(?1, thumb), thumb_revision = ?2
                          WHERE id = ?3 AND path = ?4 AND mtime = ?5 AND size = ?6 AND thumb_revision < ?2",
@@ -546,7 +546,7 @@ impl<'a> Scan<'a> {
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase());
         let thumb = if image {
-            image::open(path).ok().and_then(|img| make_thumb(&img, FILE_THUMB_EDGE))
+            open_image(path).ok().and_then(|img| make_thumb(&img, FILE_THUMB_EDGE))
         } else {
             None
         };
@@ -1280,6 +1280,12 @@ pub fn all_file_chunk_embeddings(conn: &Connection, namespace: &str) -> Result<V
 
 // ---------- image embeddings (SigLIP space) ----------
 
+/// Some downloads keep a JPEG or PNG suffix even when the server sends
+/// WebP. Prefer the signature, retaining the extension for unknown headers.
+pub(crate) fn open_image(path: &Path) -> image::ImageResult<image::DynamicImage> {
+    image::ImageReader::open(path)?.with_guessed_format()?.decode()
+}
+
 fn image_doc_hash(path: &str, mtime: i64, size: i64) -> String {
     embed::doc_hash(&format!("{path}|{mtime}|{size}"))
 }
@@ -1287,7 +1293,7 @@ fn image_doc_hash(path: &str, mtime: i64, size: i64) -> String {
 /// Large JPEG preview (bounded by `max` px) of an image file, base64 — the
 /// preview pane re-reads the disk for more detail than the stored thumbnails.
 pub fn preview_b64_for(path: &Path, max: u32) -> Option<String> {
-    jpeg_b64(&image::open(path).ok()?.thumbnail(max, max))
+    jpeg_b64(&open_image(path).ok()?.thumbnail(max, max))
 }
 
 /// An image clip's preview from its stored bytes: at most `max` pixels a
@@ -1315,7 +1321,7 @@ fn jpeg_b64(img: &image::DynamicImage) -> Option<String> {
 /// a query image in the UI. Not stored.
 pub fn thumb_b64_for(path: &Path) -> Option<String> {
     use base64::Engine;
-    let img = image::open(path).ok()?;
+    let img = open_image(path).ok()?;
     make_thumb(&img, 96).map(|b| base64::engine::general_purpose::STANDARD.encode(b))
 }
 
@@ -1444,7 +1450,7 @@ pub fn embed_pending_images(
         if crate::threads::stopping(crate::threads::Model::Image) {
             break; // a reload wants the model; its catch-up pass resumes here
         }
-        match image::open(Path::new(path)) {
+        match open_image(Path::new(path)) {
             Ok(img) => {
                 match siglip.embed_dynamic(img) {
                     Ok(vec) => put_image_embedding(conn, namespace, *id, hash, &vec)?,
@@ -1954,6 +1960,16 @@ pub fn newest_in(dir: &Path, limit: usize) -> Vec<RecentFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mismatched_image_extension_still_produces_a_preview() {
+        let path = std::env::temp_dir().join(format!("magpie-header-{}.jpg", std::process::id()));
+        image::RgbImage::new(16, 16).save_with_format(&path, image::ImageFormat::WebP).unwrap();
+        assert!(image::open(&path).is_err());
+        assert!(thumb_b64_for(&path).is_some());
+        assert!(preview_b64_for(&path, 32).is_some());
+        std::fs::remove_file(path).unwrap();
+    }
 
     /// An image clip's preview (#27): a large stored JPEG comes back at most
     /// `max` a side, its shape kept; a small one keeps its size; bytes that

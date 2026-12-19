@@ -472,6 +472,16 @@ fn migrate_steps(conn: &Connection) -> Result<()> {
     migrate_vector_namespaces(conn)?;
     migrate_legacy_text_model(conn)?;
     file_upkeep(conn)?;
+    // Retry failures from the extension-only decoder once. Successful
+    // embeddings and existing OCR content remain valid.
+    if meta_get(conn, "image_header_retry")?.is_none() {
+        conn.execute_batch(
+            "UPDATE files SET thumb_revision = 0, ocr_attempt_revision = NULL
+             WHERE id IN (SELECT file_id FROM image_embeddings WHERE dim = 0) AND thumb IS NULL;
+             DELETE FROM image_embeddings WHERE dim = 0;",
+        )?;
+        meta_set(conn, "image_header_retry", "1")?;
+    }
     Ok(())
 }
 
@@ -1141,6 +1151,26 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(failures.is_empty(), "{} of {} opens failed, first: {}", failures.len(), ROUNDS * THREADS, failures[0]);
+    }
+
+    #[test]
+    fn image_header_upgrade_retries_only_failed_markers_once() {
+        let conn = open_in_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders(id, path) VALUES (1, '/w');
+             INSERT INTO files(id, folder_id, path, name, ext, size, mtime, content, thumb_revision)
+             VALUES (1, 1, '/w/a.jpg', 'a.jpg', 'jpg', 1, 1, 'בדיקה', 1);
+             INSERT INTO image_embeddings VALUES (1, 'failed', 'h', 0, x''), (1, 'ok', 'h', 1, x'0000803f');
+             DELETE FROM meta WHERE key = 'image_header_retry';",
+        ).unwrap();
+        migrate(&conn).unwrap();
+        let count = || conn.query_row("SELECT count(*) FROM image_embeddings", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count(), 1);
+        assert_eq!(crate::files::all_image_embeddings(&conn, "ok").unwrap(), [(1, vec![1.0])]);
+        assert_eq!(conn.query_row("SELECT thumb_revision FROM files WHERE content = 'בדיקה'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        conn.execute("INSERT INTO image_embeddings VALUES (1, 'failed', 'h', 0, x'')", []).unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(count(), 2);
     }
 
     #[test]
