@@ -372,7 +372,18 @@ fn loads_both_sessions_from_local_fixtures() {
     std::fs::write(&paths.vision, MODEL).unwrap();
     std::fs::write(&paths.tokenizer, r#"{"model":{"type":"WordLevel","vocab":{"</s>":0},"unk_token":"</s>"}}"#).unwrap();
     std::fs::write(&paths.preprocessor, "{}").unwrap();
-    let loaded = Siglip::from_paths(paths, 1, IMAGE_EMBED_MODEL_ID);
-    std::fs::remove_dir_all(dir).unwrap();
-    assert_eq!(loaded.unwrap().pad_id, 0);
+    let loaded = Siglip::from_paths(paths, 1, IMAGE_EMBED_MODEL_ID).unwrap();
+    assert_eq!(loaded.pad_id, 0);
+    drop(loaded);
+
+    // Windows may briefly keep a model file open after session teardown.
+    for attempt in 0..=5 {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => break,
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) && attempt < 5 => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => panic!("failed to remove SigLIP fixtures: {e}"),
+        }
+    }
 }
