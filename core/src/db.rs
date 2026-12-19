@@ -471,6 +471,20 @@ fn migrate_steps(conn: &Connection) -> Result<()> {
     migrate_hebrew_index(conn)?;
     migrate_vector_namespaces(conn)?;
     migrate_legacy_text_model(conn)?;
+    file_upkeep(conn)?;
+    // Retry failures from the extension-only decoder once. Successful
+    // embeddings and existing OCR content remain valid.
+    if meta_get(conn, "image_header_retry")?.is_none() {
+        for ext in crate::files::IMAGE_EXTS {
+            conn.execute(
+                "UPDATE files SET thumb_revision = 0, ocr_attempt_revision = NULL
+                 WHERE thumb IS NULL AND lower(ext) = ?1",
+                [ext],
+            )?;
+        }
+        conn.execute("DELETE FROM image_embeddings WHERE dim = 0", [])?;
+        meta_set(conn, "image_header_retry", "1")?;
+    }
     Ok(())
 }
 
@@ -515,7 +529,7 @@ fn migrate_legacy_text_model(conn: &Connection) -> Result<()> {
         |r| r.get(0),
     )?;
     if used && meta_get(conn, crate::models::TEXT_MODEL_META)?.is_none() {
-        meta_set(conn, crate::models::TEXT_MODEL_META, crate::models::LEGACY_TEXT_KEY)?;
+        write_meta(conn, crate::models::TEXT_MODEL_META, crate::models::LEGACY_TEXT_KEY)?;
     }
     meta_set(conn, LEGACY_TEXT_MODEL_CHECK, "1")?;
     Ok(())
@@ -597,20 +611,107 @@ fn migrate_hebrew_index(conn: &Connection) -> Result<()> {
              INSERT INTO files_fts(files_fts, rowid, name, path, content, he_terms)
              VALUES ('delete', old.id, old.name, old.path, old.content, old.he_terms);
          END;
-         CREATE TRIGGER files_au AFTER UPDATE ON files
-             WHEN old.id IS NOT new.id OR old.name IS NOT new.name
-               OR old.path IS NOT new.path OR old.content IS NOT new.content BEGIN
-             INSERT INTO files_fts(files_fts, rowid, name, path, content, he_terms)
-             VALUES ('delete', old.id, old.name, old.path, old.content, old.he_terms);
-             INSERT INTO files_fts(rowid, name, path, content, he_terms)
-             VALUES (new.id, new.name, new.path, new.content, new.he_terms);
-         END;
          INSERT INTO files_fts(files_fts) VALUES ('rebuild');
          INSERT INTO files_fts(files_fts, rank) VALUES ('integrity-check', 1);",
     ).context("rebuild the file index with Hebrew search terms")?;
     meta_set(conn, KEY, "1")?;
     Ok(())
 }
+
+/// What follows a file's text, kept by the database itself: every way a row
+/// changes passes through these triggers, whichever code path made it.
+///
+/// - The full-text entry is rewritten only when the name, path or content
+///   changed. It was rewritten on every update (a thumbnail, the OCR time,
+///   the mtime of the size-cap re-read), each a full re-tokenization.
+/// - `embed_queue` lists the files whose text vectors may be out of date.
+///   An embed pass reads only those. Before it, every pass, a watcher pass
+///   for one saved file included, read and hashed the text of every file:
+///   53 s and 4.5 GB at 93,443 files and 3 GB of text. `ver` moves on every
+///   change, so a pass that embedded an older text does not take the row out.
+/// - `vec_dirty` lists the owners whose stored vectors changed (kind
+///   [`DIRTY_FILE_CHUNKS`]: a file's chunks, [`DIRTY_IMAGES`]: an image's
+///   vector), so the resident store updates those instead of reloading all.
+fn file_upkeep(conn: &Connection) -> Result<()> {
+    // Upgrade the fork's older trigger once. Keep its Hebrew terms in
+    // sync, including row-id changes, without touching FTS for thumbnails.
+    let au: Option<String> = conn
+        .query_row("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'files_au'", [], |r| r.get(0))
+        .optional()?;
+    if !au.is_some_and(|sql| sql.contains("UPDATE OF name, path, content, id") && sql.contains("he_terms")) {
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS files_au;
+         CREATE TRIGGER files_au AFTER UPDATE OF name, path, content, id ON files
+             WHEN old.id IS NOT new.id OR old.name IS NOT new.name
+               OR old.path IS NOT new.path OR old.content IS NOT new.content BEGIN
+             INSERT INTO files_fts(files_fts, rowid, name, path, content, he_terms)
+             VALUES ('delete', old.id, old.name, old.path, old.content, old.he_terms);
+             INSERT INTO files_fts(rowid, name, path, content, he_terms)
+             VALUES (new.id, new.name, new.path, new.content, new.he_terms);
+         END;",
+        )?;
+    }
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS embed_queue (
+            file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+            ver     INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TRIGGER IF NOT EXISTS files_eq_ai AFTER INSERT ON files
+        WHEN new.content IS NOT NULL BEGIN
+            INSERT INTO embed_queue(file_id) VALUES (new.id)
+            ON CONFLICT(file_id) DO UPDATE SET ver = ver + 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS files_eq_au AFTER UPDATE OF name, path, content ON files
+        WHEN old.name IS NOT new.name OR old.path IS NOT new.path OR old.content IS NOT new.content BEGIN
+            INSERT INTO embed_queue(file_id) VALUES (new.id)
+            ON CONFLICT(file_id) DO UPDATE SET ver = ver + 1;
+        END;
+
+        CREATE TABLE IF NOT EXISTS vec_dirty (
+            kind INTEGER NOT NULL,
+            id   INTEGER NOT NULL,
+            PRIMARY KEY (kind, id)
+        ) WITHOUT ROWID;
+        -- ON CONFLICT DO NOTHING, not INSERT OR IGNORE: a statement's own
+        -- conflict algorithm (an upsert's is ABORT) overrides the OR IGNORE
+        -- of the triggers it fires
+        CREATE TRIGGER IF NOT EXISTS file_chunks_vd_ai AFTER INSERT ON file_chunks BEGIN
+            INSERT INTO vec_dirty(kind, id) VALUES (0, new.file_id) ON CONFLICT DO NOTHING;
+        END;
+        CREATE TRIGGER IF NOT EXISTS file_chunks_vd_ad AFTER DELETE ON file_chunks BEGIN
+            INSERT INTO vec_dirty(kind, id) VALUES (0, old.file_id) ON CONFLICT DO NOTHING;
+        END;
+        CREATE TRIGGER IF NOT EXISTS image_embeddings_vd_ai AFTER INSERT ON image_embeddings BEGIN
+            INSERT INTO vec_dirty(kind, id) VALUES (1, new.file_id) ON CONFLICT DO NOTHING;
+        END;
+        CREATE TRIGGER IF NOT EXISTS image_embeddings_vd_au AFTER UPDATE ON image_embeddings BEGIN
+            INSERT INTO vec_dirty(kind, id) VALUES (1, new.file_id) ON CONFLICT DO NOTHING;
+        END;
+        CREATE TRIGGER IF NOT EXISTS image_embeddings_vd_ad AFTER DELETE ON image_embeddings BEGIN
+            INSERT INTO vec_dirty(kind, id) VALUES (1, old.file_id) ON CONFLICT DO NOTHING;
+        END;
+        "#,
+    )?;
+    // once: the files that were there before the queue was. A pass skips
+    // those whose stored chunks already match their text (same hash), so
+    // this costs one read of each file, a batch at a time, and no model run.
+    // Files whose text went away still hold chunks: queued, the pass drops them.
+    if meta_get(conn, "embed_queue")?.as_deref() != Some("1") {
+        conn.execute_batch(
+            "DELETE FROM file_chunks WHERE file_id NOT IN (SELECT id FROM files);
+             INSERT OR IGNORE INTO embed_queue(file_id)
+                 SELECT id FROM files WHERE content IS NOT NULL
+                 UNION SELECT DISTINCT file_id FROM file_chunks;",
+        )?;
+        meta_set(conn, "embed_queue", "1")?;
+    }
+    Ok(())
+}
+
+/// [`file_upkeep`]'s `vec_dirty` kinds.
+pub const DIRTY_FILE_CHUNKS: i64 = 0;
+pub const DIRTY_IMAGES: i64 = 1;
 
 /// Folders added from a network share before issue #29 was fixed were
 /// stored as `UNC\server\share\..`: the verbatim `\\?\UNC\` with only `\\?\`
@@ -623,6 +724,12 @@ fn repair_unc_folders(conn: &Connection) -> Result<()> {
         &format!("UPDATE OR IGNORE folders SET path = '\\\\' || substr(path, 5) WHERE {BROKEN}"),
         [],
     )?;
+    // every open runs this: the delete below walks every file row (no index
+    // on folder_id), 0.6 s at 93,000 files, so only when there is one to go
+    let left: bool = conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM folders WHERE {BROKEN})"), [], |r| r.get(0))?;
+    if !left {
+        return Ok(());
+    }
     conn.execute(
         &format!("DELETE FROM files WHERE folder_id IN (SELECT id FROM folders WHERE {BROKEN})"),
         [],
@@ -664,6 +771,43 @@ pub fn meta_get(conn: &Connection, key: &str) -> Result<Option<String>> {
 }
 
 pub fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    use crate::models::{IMAGE_MODEL_META, TEXT_MODEL_META};
+    if !matches!(key, TEXT_MODEL_META | IMAGE_MODEL_META) {
+        return write_meta(conn, key, value);
+    }
+    // A settings import already holds a transaction. A direct selection
+    // needs its own so workers never observe a half-switched queue.
+    let tx = conn.is_autocommit().then(|| write_tx(conn)).transpose()?;
+    if meta_get(conn, key)?.as_deref() != Some(value) {
+        write_meta(conn, key, value)?;
+        if key == TEXT_MODEL_META {
+            let model = crate::models::selected_text(conn)?.namespace;
+            conn.execute_batch(
+                "INSERT INTO vec_dirty(kind, id) SELECT DISTINCT 0, file_id FROM file_chunks WHERE true
+                     ON CONFLICT DO NOTHING;
+                 UPDATE embed_queue SET ver = ver + 1;",
+            )?;
+            conn.execute(
+                "INSERT INTO embed_queue(file_id)
+                 SELECT id FROM files WHERE content IS NOT NULL AND NOT EXISTS
+                    (SELECT 1 FROM file_chunks WHERE file_id = files.id AND model = ?1)
+                 ON CONFLICT DO NOTHING",
+                [model],
+            )?;
+        } else {
+            conn.execute_batch(
+                "INSERT INTO vec_dirty(kind, id) SELECT DISTINCT 1, file_id FROM image_embeddings WHERE true
+                 ON CONFLICT DO NOTHING;",
+            )?;
+        }
+    }
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn write_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO meta(key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1013,6 +1157,34 @@ mod tests {
     }
 
     #[test]
+    fn image_header_upgrade_retries_only_failed_markers_once() {
+        let conn = open_in_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders(id, path) VALUES (1, '/w');
+             INSERT INTO files(id, folder_id, path, name, ext, size, mtime, content, thumb_revision)
+             VALUES (1, 1, '/w/a.jpg', 'a.jpg', 'jpg', 1, 1, 'בדיקה', 1);
+             INSERT INTO files(id, folder_id, path, name, ext, size, mtime, thumb_revision)
+             VALUES (2, 1, '/w/b.jpg', 'b.jpg', 'jpg', 1, 1, 1);
+             UPDATE files SET ocr_attempt_revision = 'old';
+             INSERT INTO image_embeddings VALUES (1, 'failed', 'h', 0, x''), (1, 'ok', 'h', 1, x'0000803f');
+             DELETE FROM meta WHERE key = 'image_header_retry';",
+        ).unwrap();
+        migrate(&conn).unwrap();
+        let count = || conn.query_row("SELECT count(*) FROM image_embeddings", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count(), 1);
+        let retried: i64 = conn.query_row(
+            "SELECT count(*) FROM files WHERE thumb_revision = 0 AND ocr_attempt_revision IS NULL",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(retried, 2);
+        assert_eq!(crate::files::all_image_embeddings(&conn, "ok").unwrap(), [(1, vec![1.0])]);
+        assert_eq!(conn.query_row("SELECT thumb_revision FROM files WHERE content = 'בדיקה'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        conn.execute("INSERT INTO image_embeddings VALUES (1, 'failed', 'h', 0, x'')", []).unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(count(), 2);
+    }
+
+    #[test]
     fn legacy_vectors_keep_their_model_and_other_spaces_are_never_loaded() {
         let conn = open_in_memory().unwrap();
         conn.execute_batch(
@@ -1113,7 +1285,7 @@ mod tests {
             )
             .unwrap();
         }
-        let dims = |s: &VectorStore| (s.file_chunks[0].1.len(), s.images[0].1.len(), s.clips.len());
+        let dims = |s: &VectorStore| (s.file_chunks.first_dim(), s.images.first_dim(), s.clips.len());
 
         assert_eq!(dims(&VectorStore::load(&conn).unwrap()), (2, 1, 0), "the Base default never loads E5 Small vectors");
         meta_set(&conn, TEXT_MODEL_META, "e5-small").unwrap();

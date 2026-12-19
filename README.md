@@ -265,7 +265,7 @@ Fork CI builds a portable Windows artifact. The manual Release workflow publishe
 | `src-tauri/` | Tauri shell for commands, tray, global shortcuts, window and clipboard monitoring. |
 | `src/` | Single-window React interface. |
 
-Vectors are L2-normalized `f32` BLOBs in SQLite. Search computes dot products in memory across all vectors, with full recall and less than 15 ms at tens of thousands of chunks. If a larger corpus needs a different approach, the same database file can use `sqlite-vec`.
+Vectors are L2-normalized `f32` BLOBs in SQLite. Search takes dot products over all vectors in memory: full recall, split across CPU cores: 10 ms at 137,000 chunks, 94 ms at two million. Each file's vectors sit together, so a changed file replaces only its own; the store loads in the background after launch. A much larger corpus could use `sqlite-vec` on the same database file.
 
 ## Roadmap
 

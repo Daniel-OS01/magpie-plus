@@ -24,7 +24,7 @@ fn main() -> Result<()> {
             println!("{status}");
         }
     }, &|| false)?;
-    ensure!(files::embed_pending_files(&conn, &mut model, |_, _| {})? == 3);
+    ensure!(files::embed_pending_files(&conn, &mut model, |_, _| {}, || {})? == 3);
     let store = VectorStore::load(&conn)?;
     for (query, expected) in [
         ("איך לטפל בצמחי עגבנייה בגינה?", "garden.txt"),

@@ -114,7 +114,7 @@ pub(crate) fn spawn_video_index(app: AppHandle) {
                 }
                 let _ = app.emit(
                     "local-progress",
-                    json!({ "stage": "videos", "done": done, "total": total }),
+                    json!({ "operation": "videos", "stage": "videos", "done": done, "total": total }),
                 );
                 // hold the model only per video; skip (retry next pass) if a
                 // bulk image embed owns it right now
@@ -151,15 +151,15 @@ pub(crate) fn spawn_video_index(app: AppHandle) {
                 *note.lock().unwrap() = String::new();
                 if n > 0 {
                     reload_store(&db_path, &store);
-                    let _ = app.emit("local-done", json!({ "videos": n }));
                     // fresh shots may need frame OCR (no-op when OCR is off)
                     spawn_ocr_index(app.clone());
                 }
+                let _ = app.emit("local-done", json!({ "operation": "videos", "videos": n }));
             }
             Err(e) => {
                 *note.lock().unwrap() = e.to_string();
                 log::warn!("video indexing failed: {e:#}");
-                let _ = app.emit("local-error", format!("video indexing: {e}"));
+                let _ = app.emit("local-error", json!({ "operation": "videos", "message": format!("video indexing: {e}") }));
             }
         }
         running.store(false, Ordering::SeqCst);
@@ -549,27 +549,23 @@ pub(crate) fn spawn_model_init(app: AppHandle) {
                     // minutes of work on a first launch (browser history):
                     // done in rounds that give the model to a waiting pass
                     run_yielding(magpie_core::threads::Model::Text, || {
-                        let mut guard = embedder.lock().unwrap();
+                        // a running file embed worker hands the model over
+                        let mut guard = lock_model(&embedder, magpie_core::threads::Model::Text);
                         let Some(e) = guard.as_mut() else { return Ok(0) };
                         let repos = sync::embed_pending(&conn, e, |p| {
                             let _ = app2.emit("sync-progress", &p);
                         })?;
-                        let files_n = files::embed_pending_files(&conn, e, |done, total| {
-                            if total > 0 {
-                                let _ = app2.emit(
-                                    "local-progress",
-                                    json!({ "stage": "embed", "done": done, "total": total }),
-                                );
-                            }
-                        })?;
                         let bm = bookmarks::embed_pending_bookmarks(&conn, e, |_, _| {})?;
                         let hi = history::embed_pending_history(&conn, e, |_, _| {})?;
                         let cl = clips::embed_pending_clips(&conn, e, |_, _| {})?;
-                        Ok(repos + files_n + bm + hi + cl)
+                        Ok(repos + bm + hi + cl)
                     })
                 })
                 .await;
                 reload_store(&db_path, &store);
+                // files last, on their own worker: a first index of a big
+                // folder is hours of work, and the rest must not wait on it
+                spawn_file_embed(app.clone());
                 // close out any progress state the catch-up opened; without
                 // these the UI spinner never stops
                 let _ = app.emit("sync-done", json!({ "catchup": true }));
@@ -905,22 +901,7 @@ pub(crate) fn spawn_ocr_index(app: AppHandle) {
         .await;
         if matches!(worked, Ok(Ok(n)) if n > 0) {
             let _ = app.emit("local-done", json!({ "ocr": true }));
-            let state = app.state::<AppState>();
-            let path = state.db_path.clone();
-            let store = state.store.clone();
-            let embedder = state.embedder.clone();
-            tokio::task::spawn_blocking(move || {
-                let result = run_yielding(magpie_core::threads::Model::Text, || {
-                    let mut model = embedder.lock().unwrap();
-                    let Some(model) = model.as_mut() else { return Ok(0) };
-                    let conn = db::open(&path)?;
-                    files::embed_pending_files(&conn, model, |_, _| {})
-                });
-                if let Err(error) = result {
-                    log::warn!("OCR text embedding pass failed: {error}");
-                }
-                reload_store(&path, &store);
-            });
+            spawn_file_embed(app.clone());
         }
         match worked {
             Ok(Ok(n)) if n > 0 => log::info!("OCR attempted {n} rows"),
@@ -1058,12 +1039,12 @@ pub(crate) fn spawn_siglip_init(app: AppHandle) {
                     let conn = db::open(&catchup_path)?;
                     // rounds that give the model to a waiting index pass
                     run_yielding(magpie_core::threads::Model::Image, || {
-                        match siglip.lock().unwrap().as_mut() {
+                        match lock_model(&siglip, magpie_core::threads::Model::Image).as_mut() {
                             Some(s) => files::embed_pending_images(&conn, s, |done, total| {
                                 if total > 0 {
                                     let _ = app2.emit(
                                         "local-progress",
-                                        json!({ "stage": "embed-images", "done": done, "total": total }),
+                                        json!({ "operation": "image-catchup", "stage": "embed-images", "done": done, "total": total }),
                                     );
                                 }
                             }),
@@ -1073,7 +1054,7 @@ pub(crate) fn spawn_siglip_init(app: AppHandle) {
                 })
                 .await;
                 reload_store(&db_path, &store);
-                let _ = app.emit("local-done", json!({ "catchup": true }));
+                let _ = app.emit("local-done", json!({ "operation": "image-catchup", "catchup": true }));
                 if let Ok(Ok(n)) = done {
                     if n > 0 {
                         let _ = app.emit("embed-caught-up", n);

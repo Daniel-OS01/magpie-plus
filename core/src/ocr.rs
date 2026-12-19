@@ -45,7 +45,7 @@ impl OcrEngine {
     }
 
     pub fn extract_text_from_path(&mut self, path: &Path) -> Result<String> {
-        self.extract_text(&image::open(path)?)
+        self.extract_text(&crate::files::open_image(path)?)
     }
 }
 
@@ -284,7 +284,7 @@ impl Ocr {
 
     /// [`Self::extract_text`] for an image file on disk.
     pub fn extract_text_from_path(&mut self, path: &Path) -> Result<String> {
-        let img = image::open(path)?;
+        let img = crate::files::open_image(path)?;
         self.extract_text(&img)
     }
 

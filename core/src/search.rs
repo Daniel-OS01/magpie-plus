@@ -35,15 +35,21 @@ pub fn rrf_fuse(lists: &[Vec<i64>]) -> Vec<(i64, f32)> {
     out
 }
 
-/// All embedding vectors held resident in memory. Reload after any embed or
-/// sync pass; per-query loading from SQLite does not survive chunk-scale
-/// corpora (tens of MB per keystroke).
+/// All embedding vectors held resident in memory; per-query loading from
+/// SQLite does not survive chunk-scale corpora (tens of MB per keystroke).
+///
+/// The two that grow with the folders, file chunks and images, are kept up
+/// to date owner by owner ([`FilesDelta`]): reloading them after every pass
+/// read every vector again (3 GB at two million chunks) and held the old
+/// and the new copy at once. The rest are small and reloaded whole
+/// ([`Self::read_small`]).
 pub struct VectorStore {
     /// (repo_id, chunk vector); repo_id repeats across a repo's README chunks.
     pub repos: Vec<(i64, Vec<f32>)>,
-    /// (file_id, chunk vector); file_id repeats across a file's chunks.
-    pub file_chunks: Vec<(i64, Vec<f32>)>,
-    pub images: Vec<(i64, Vec<f32>)>,
+    /// Each text file's chunk vectors (e5).
+    pub file_chunks: ChunkIndex,
+    /// Each image's vector (SigLIP).
+    pub images: ChunkIndex,
     pub bookmarks: Vec<(i64, Vec<f32>)>,
     pub history: Vec<(i64, Vec<f32>)>,
     pub clips: Vec<(i64, Vec<f32>)>,
@@ -53,41 +59,317 @@ pub struct VectorStore {
     pub clip_images: Vec<(i64, Vec<f32>)>,
 }
 
+const FILE_CHUNKS_SQL: &str = "SELECT file_id, dim, vec FROM file_chunks WHERE model = ?1";
+const IMAGES_SQL: &str = "SELECT file_id, dim, vec FROM image_embeddings WHERE dim > 0 AND model = ?1";
+/// Owners [`VectorStore::refresh_files`] reads per step: bounds the memory
+/// a big change (a folder added or removed) takes on top of the store.
+const REFRESH_STEP: usize = 512;
+
 impl VectorStore {
-    /// Loads the spaces of the selected models. Sources that exist only in
-    /// the E5 Small and SigLIP Base spaces stay empty while another model
-    /// is selected.
+    /// Every vector, from scratch. Only reads: what `vec_dirty` still lists
+    /// is read again by the next refresh, which replaces owners whole, so a
+    /// change made while this reads is never lost and reading one twice
+    /// changes nothing. (Clearing it here took the write lock, and a busy
+    /// index pass could make the launch's load fail.) Callers must not run a
+    /// refresh at the same time: one applied before this one's older read
+    /// would be overwritten (see the app's store lock).
     pub fn load(conn: &Connection) -> Result<Self> {
-        let text = crate::models::selected_text(conn)?;
-        let image = crate::models::selected_image(conn)?;
-        let legacy_text = text.is_legacy_space();
-        let default_image = image.is_default();
-        let when = |on: bool, load: &dyn Fn() -> Result<Vec<(i64, Vec<f32>)>>| {
-            if on { load() } else { Ok(Vec::new()) }
-        };
-        Ok(Self {
-            repos: when(legacy_text, &|| db::all_repo_chunk_embeddings(conn))?,
-            file_chunks: crate::files::all_file_chunk_embeddings(conn, text.namespace)?,
-            images: crate::files::all_image_embeddings(conn, image.namespace)?,
-            bookmarks: when(legacy_text, &|| crate::bookmarks::all_bookmark_embeddings(conn))?,
-            history: when(legacy_text, &|| crate::history::all_history_embeddings(conn))?,
-            clips: when(legacy_text, &|| crate::clips::all_clip_embeddings(conn))?,
-            video_shots: crate::videos::all_shot_embeddings(conn, image.namespace)?,
-            clip_images: when(default_image, &|| crate::clips::all_clip_image_embeddings(conn))?,
-        })
+        let mut store = Self::empty();
+        store.file_chunks = ChunkIndex::load(conn, crate::models::selected_text(conn)?.namespace, FILE_CHUNKS_SQL,
+            "SELECT file_id, COUNT(*) FROM file_chunks WHERE model = ?1 GROUP BY file_id")?;
+        store.images = ChunkIndex::load(conn, crate::models::selected_image(conn)?.namespace, IMAGES_SQL,
+            "SELECT file_id, 1 FROM image_embeddings WHERE dim > 0 AND model = ?1")?;
+        store.reload_small(conn)?;
+        Ok(store)
     }
 
     pub fn empty() -> Self {
         Self {
             repos: Vec::new(),
-            file_chunks: Vec::new(),
-            images: Vec::new(),
+            file_chunks: ChunkIndex::default(),
+            images: ChunkIndex::default(),
             bookmarks: Vec::new(),
             history: Vec::new(),
             clips: Vec::new(),
             video_shots: Vec::new(),
             clip_images: Vec::new(),
         }
+    }
+
+    /// Reload the small kinds whole (repos, web, clips, video shots).
+    fn reload_small(&mut self, conn: &Connection) -> Result<()> {
+        if crate::models::selected_text(conn)?.is_legacy_space() {
+            self.repos = db::all_repo_chunk_embeddings(conn)?;
+            self.bookmarks = crate::bookmarks::all_bookmark_embeddings(conn)?;
+            self.history = crate::history::all_history_embeddings(conn)?;
+            self.clips = crate::clips::all_clip_embeddings(conn)?;
+        }
+        let image = crate::models::selected_image(conn)?;
+        self.video_shots = crate::videos::all_shot_embeddings(conn, image.namespace)?;
+        if image.is_default() {
+            self.clip_images = crate::clips::all_clip_image_embeddings(conn)?;
+        }
+        Ok(())
+    }
+
+    /// The small kinds read fresh, for [`Self::apply_small`]: read without
+    /// the store's lock, swapped in under it.
+    pub fn read_small(conn: &Connection) -> Result<Self> {
+        let mut fresh = Self::empty();
+        fresh.reload_small(conn)?;
+        Ok(fresh)
+    }
+
+    /// Take the small kinds of a [`Self::read_small`].
+    pub fn apply_small(&mut self, fresh: Self) {
+        self.repos = fresh.repos;
+        self.bookmarks = fresh.bookmarks;
+        self.history = fresh.history;
+        self.clips = fresh.clips;
+        self.video_shots = fresh.video_shots;
+        self.clip_images = fresh.clip_images;
+    }
+}
+
+/// The owners whose file chunks or image vectors changed since the last
+/// read, with what is stored for them now: a step of
+/// [`VectorStore::refresh_files`], read without the store's lock and applied
+/// under it. Reading takes those owners off `vec_dirty` in the same
+/// transaction, so nothing written later is lost.
+pub struct FilesDelta {
+    chunks: Vec<(i64, Stored)>,
+    images: Vec<(i64, Stored)>,
+}
+
+impl FilesDelta {
+    /// Up to [`REFRESH_STEP`] changed owners; None when nothing changed.
+    pub fn read(conn: &Connection) -> Result<Option<Self>> {
+        let tx = db::write_tx(conn)?;
+        let dirty: Vec<(i64, i64)> = tx
+            .prepare_cached("SELECT kind, id FROM vec_dirty LIMIT ?1")?
+            .query_map([REFRESH_STEP as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if dirty.is_empty() {
+            return Ok(None);
+        }
+        let mut delta = Self { chunks: Vec::new(), images: Vec::new() };
+        let text = crate::models::selected_text(&tx)?;
+        let image = crate::models::selected_image(&tx)?;
+        for (kind, id) in dirty {
+            tx.execute("DELETE FROM vec_dirty WHERE kind = ?1 AND id = ?2", [kind, id])?;
+            match kind {
+                db::DIRTY_FILE_CHUNKS => delta
+                    .chunks
+                    .push((id, read_owner(&tx, &format!("{FILE_CHUNKS_SQL} AND file_id = ?2"), text.namespace, id)?)),
+                db::DIRTY_IMAGES => {
+                    delta.images.push((id, read_owner(&tx, &format!("{IMAGES_SQL} AND file_id = ?2"), image.namespace, id)?))
+                }
+                _ => {} // a kind from a newer build: nothing here reads it
+            }
+        }
+        tx.commit()?;
+        Ok(Some(delta))
+    }
+
+    /// Owners in this step.
+    pub fn len(&self) -> usize {
+        self.chunks.len() + self.images.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl VectorStore {
+    /// Put a [`FilesDelta`] in.
+    pub fn apply_files(&mut self, delta: FilesDelta) {
+        for (id, owner) in delta.chunks {
+            self.file_chunks.put(id, owner);
+        }
+        for (id, owner) in delta.images {
+            self.images.put(id, owner);
+        }
+    }
+
+    /// Bring the file chunks and images up to date, all in this store's own
+    /// thread (tests, tools). The app reads each step without holding the
+    /// store's lock instead; see its `refresh_store`.
+    pub fn refresh_files(&mut self, conn: &Connection) -> Result<()> {
+        while let Some(delta) = FilesDelta::read(conn)? {
+            self.apply_files(delta);
+        }
+        Ok(())
+    }
+}
+
+/// What is stored for one owner now: (dim, its vectors back to back), or
+/// None when it has none.
+pub type Stored = Option<(usize, Vec<f32>)>;
+
+/// One owner's [`Stored`], by `sql` with model and owner id.
+fn read_owner(conn: &Connection, sql: &str, model: &str, id: i64) -> Result<Stored> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut rows = stmt.query(rusqlite::params![model, id])?;
+    let mut owner: Option<(usize, Vec<f32>)> = None;
+    while let Some(r) = rows.next()? {
+        let dim = r.get::<_, i64>(1)? as usize;
+        let bytes = r.get_ref(2)?.as_blob()?;
+        if dim == 0 || bytes.len() != dim * 4 {
+            continue; // corrupt row; skip rather than crash
+        }
+        let (d, data) = owner.get_or_insert_with(|| (dim, Vec::new()));
+        if *d == dim {
+            extend_le_f32(data, bytes);
+        }
+    }
+    Ok(owner)
+}
+
+fn extend_le_f32(out: &mut Vec<f32>, bytes: &[u8]) {
+    let (words, _) = bytes.as_chunks::<4>();
+    out.extend(words.iter().map(|w| f32::from_le_bytes(*w)));
+}
+
+/// Vectors grouped by owner: a file's chunks, or an image's one vector.
+/// Each owner's vectors sit back to back in one allocation (not one per
+/// vector), owners can be replaced or dropped one at a time, and a search
+/// scores each owner by its best vector, owners split across cores.
+#[derive(Default)]
+pub struct ChunkIndex {
+    owners: Vec<Owner>,
+    pos: std::collections::HashMap<i64, usize>,
+    vectors: usize,
+}
+
+struct Owner {
+    id: i64,
+    dim: usize,
+    data: Vec<f32>,
+}
+
+impl ChunkIndex {
+    #[cfg(test)]
+    pub(crate) fn first_dim(&self) -> usize {
+        self.owners[0].dim
+    }
+
+    /// Stream `sql` (id, dim, vec) in. `counts_sql` (id, vectors) sizes each
+    /// owner first, so nothing is allocated twice or left over.
+    fn load(conn: &Connection, model: &str, sql: &str, counts_sql: &str) -> Result<Self> {
+        let mut counts: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+        {
+            let mut stmt = conn.prepare(counts_sql)?;
+            let mut rows = stmt.query([model])?;
+            while let Some(r) = rows.next()? {
+                counts.insert(r.get(0)?, r.get::<_, i64>(1)? as usize);
+            }
+        }
+        let mut idx = Self::default();
+        idx.owners.reserve_exact(counts.len());
+        idx.pos.reserve(counts.len());
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = stmt.query([model])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let dim = r.get::<_, i64>(1)? as usize;
+            let bytes = r.get_ref(2)?.as_blob()?;
+            if dim == 0 || bytes.len() != dim * 4 {
+                continue; // corrupt row; skip rather than crash
+            }
+            let at = match idx.pos.get(&id) {
+                Some(&at) => at,
+                None => {
+                    let cap = counts.get(&id).copied().unwrap_or(1) * dim;
+                    idx.owners.push(Owner { id, dim, data: Vec::with_capacity(cap) });
+                    idx.pos.insert(id, idx.owners.len() - 1);
+                    idx.owners.len() - 1
+                }
+            };
+            let owner = &mut idx.owners[at];
+            if owner.dim == dim {
+                extend_le_f32(&mut owner.data, bytes);
+                idx.vectors += 1;
+            }
+        }
+        Ok(idx)
+    }
+
+    /// Vectors held, over all owners.
+    pub fn len(&self) -> usize {
+        self.vectors
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.vectors == 0
+    }
+
+    /// Replace an owner's vectors (dim, back to back); None drops it.
+    pub fn put(&mut self, id: i64, owner: Stored) {
+        if let Some(at) = self.pos.remove(&id) {
+            let old = self.owners.swap_remove(at);
+            self.vectors -= old.data.len() / old.dim;
+            if let Some(moved) = self.owners.get(at) {
+                self.pos.insert(moved.id, at);
+            }
+        }
+        if let Some((dim, mut data)) = owner.filter(|(dim, data)| *dim > 0 && !data.is_empty()) {
+            data.shrink_to_fit();
+            self.vectors += data.len() / dim;
+            self.pos.insert(id, self.owners.len());
+            self.owners.push(Owner { id, dim, data });
+        }
+    }
+
+    /// The `limit` owners nearest to `q`, each by its best vector: (id,
+    /// similarity), best first, ties by id. Owners of another dimension
+    /// match nothing.
+    pub fn top(&self, q: &[f32], limit: usize) -> Vec<(i64, f32)> {
+        use rayon::prelude::*;
+        let mut scored: Vec<(i64, f32)> = self
+            .owners
+            .par_iter()
+            .with_min_len(256)
+            .filter(|o| o.dim == q.len())
+            .map(|o| {
+                let best = o
+                    .data
+                    .chunks_exact(o.dim)
+                    .map(|v| dot(q, v))
+                    .fold(f32::NEG_INFINITY, f32::max);
+                (o.id, best)
+            })
+            .collect();
+        let order = |a: &(i64, f32), b: &(i64, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        if limit == 0 {
+            return Vec::new();
+        }
+        if scored.len() > limit {
+            scored.select_nth_unstable_by(limit - 1, order);
+            scored.truncate(limit);
+        }
+        scored.sort_by(order);
+        scored
+    }
+}
+
+impl From<Vec<(i64, Vec<f32>)>> for ChunkIndex {
+    /// Pairs as the store held them before, an owner's id repeating across
+    /// its vectors (tests).
+    fn from(pairs: Vec<(i64, Vec<f32>)>) -> Self {
+        let mut grouped: Vec<(i64, Stored)> = Vec::new();
+        for (id, v) in pairs {
+            match grouped.iter_mut().find(|(gid, _)| *gid == id) {
+                Some((_, Some((dim, data)))) if *dim == v.len() => data.extend(v),
+                Some(_) => {}
+                None => grouped.push((id, Some((v.len(), v)))),
+            }
+        }
+        let mut idx = Self::default();
+        for (id, owner) in grouped {
+            idx.put(id, owner);
+        }
+        idx
     }
 }
 
@@ -328,10 +610,10 @@ pub fn search_files_ranked(
         .collect();
     // a file ranks by its best chunk; images with OCR text sit in this
     // space as well as in the image space
-    let text_vecs = qvec.map(|q| top_similar_grouped(&store.file_chunks, q, per_list));
+    let text_vecs = qvec.map(|q| store.file_chunks.top(q, per_list));
     let image_vecs = image_qvec
         .filter(|_| scope != LocalScope::Text)
-        .map(|q| top_similar(&store.images, q, per_list));
+        .map(|q| store.images.top(q, per_list));
     let vecs = match (text_vecs, image_vecs) {
         (Some(text), Some(images)) if scope == LocalScope::Images => vec![merge_vector_lists(vec![images, text])],
         (Some(text), Some(images)) => vec![merge_vector_lists(vec![text, images])],
@@ -543,7 +825,7 @@ pub fn search_images(
     image_qvec: &[f32],
     limit: usize,
 ) -> Result<Vec<crate::files::FileHit>> {
-    let scored = top_similar(&store.images, image_qvec, limit);
+    let scored = store.images.top(image_qvec, limit);
     let scores: std::collections::HashMap<i64, f32> = scored.iter().copied().collect();
     let ids: Vec<i64> = scored.into_iter().map(|(id, _)| id).collect();
     crate::files::files_by_ids(conn, &ids, &scores)
@@ -777,7 +1059,7 @@ mod tests {
         let no_match = "כוכב REF99";
         assert!(search_files(&conn, &store, no_match, None, None, LocalScope::Images, 3).unwrap().is_empty());
         let store = VectorStore {
-            file_chunks: vec![(1, vec![1.0])],
+            file_chunks: vec![(1, vec![1.0])].into(),
             ..store
         };
         let vector_hits = search_files(&conn, &store, no_match, Some(&[1.0]), None, LocalScope::Images, 3).unwrap();
@@ -799,8 +1081,8 @@ mod tests {
         // raw cosines as the two models produce them: E5 high for anything,
         // SigLIP low even for the right image
         let store = VectorStore {
-            file_chunks: vec![(1, vec![0.82, 0.57]), (3, vec![0.80, 0.60])],
-            images: vec![(2, vec![0.12, 0.0]), (1, vec![0.02, 0.0])],
+            file_chunks: vec![(1, vec![0.82, 0.57]), (3, vec![0.80, 0.60])].into(),
+            images: vec![(2, vec![0.12, 0.0]), (1, vec![0.02, 0.0])].into(),
             ..VectorStore::empty()
         };
         let ids = |scope| {
@@ -823,7 +1105,7 @@ mod tests {
         )
         .unwrap();
         let store = VectorStore {
-            file_chunks: vec![(1, vec![1.0])],
+            file_chunks: vec![(1, vec![1.0])].into(),
             ..VectorStore::empty()
         };
         let hits = search_files(&conn, &store, "בית", Some(&[1.0]), None, LocalScope::All, 1)
@@ -850,7 +1132,7 @@ mod tests {
             .collect();
         let extra_exact = (1..=60).find(|id| !shortlisted.contains(id)).unwrap();
         let store = VectorStore {
-            file_chunks: vec![(61, vec![1.0]), (extra_exact, vec![0.0])],
+            file_chunks: vec![(61, vec![1.0]), (extra_exact, vec![0.0])].into(),
             ..VectorStore::empty()
         };
         let (hits, exact) =
@@ -875,7 +1157,7 @@ mod tests {
         )
         .unwrap();
         let store = VectorStore {
-            file_chunks: vec![(1, vec![1.0, 0.0])],
+            file_chunks: vec![(1, vec![1.0, 0.0])].into(),
             ..VectorStore::empty()
         };
         // query vector aligned with the OCR chunk; query text matches no name
@@ -1015,6 +1297,52 @@ mod tests {
         let grouped = top_similar_grouped(&chunks, &[1.0, 0.0], 5);
         assert_eq!(grouped[0], (10, 0.9));
         assert_eq!(grouped[1], (11, 0.5));
+    }
+
+    /// The owner-grouped scan returns exactly what the old per-vector scan
+    /// did: same ids, same similarities, same order, ties by id, for every
+    /// cut. Includes repeated vectors (ties), several sizes of owner, and
+    /// owners of another dimension.
+    #[test]
+    fn chunk_index_ranks_exactly_like_the_flat_scan() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let dim = 8;
+        let mut pairs: Vec<(i64, Vec<f32>)> = Vec::new();
+        for owner in 0..400i64 {
+            for _ in 0..(1 + next() % 5) {
+                // values from a small set, so many vectors and scores tie
+                let v: Vec<f32> = (0..dim).map(|_| (next() % 5) as f32 - 2.0).collect();
+                pairs.push((owner, v));
+            }
+        }
+        pairs.push((900, vec![1.0; dim + 1])); // another dimension
+        let idx = ChunkIndex::from(pairs.clone());
+        assert_eq!(idx.len(), pairs.len(), "the other dimension is held, only never scored");
+        for _ in 0..20 {
+            let q: Vec<f32> = (0..dim).map(|_| (next() % 5) as f32 - 2.0).collect();
+            for limit in [0, 1, 7, 50, 399, 400, 401, 1000] {
+                assert_eq!(idx.top(&q, limit), top_similar_grouped(&pairs, &q, limit), "limit {limit}");
+            }
+        }
+        // one vector per owner (images) against the plain scan
+        let singles: Vec<(i64, Vec<f32>)> = (0..300).map(|i| (i, vec![(next() % 3) as f32, 1.0])).collect();
+        let idx = ChunkIndex::from(singles.clone());
+        assert_eq!(idx.top(&[1.0, 0.5], 40), top_similar(&singles, &[1.0, 0.5], 40));
+        // replacing and dropping owners
+        let mut idx = ChunkIndex::from(vec![(1, vec![1.0, 0.0]), (2, vec![0.0, 1.0]), (3, vec![0.5, 0.5])]);
+        idx.put(1, None);
+        idx.put(2, Some((2, vec![0.9, 0.0, 0.1, 0.0])));
+        assert_eq!(idx.len(), 3);
+        assert_eq!(idx.top(&[1.0, 0.0], 5), vec![(2, 0.9), (3, 0.5)]);
+        idx.put(3, None);
+        idx.put(2, None);
+        assert!(idx.is_empty() && idx.top(&[1.0, 0.0], 5).is_empty());
     }
 
     #[test]

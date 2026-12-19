@@ -640,6 +640,7 @@ interface StarsProgress {
 }
 
 interface LocalProgress {
+  operation: "scan" | "files" | "image-catchup" | "videos";
   stage: "scan" | "embed" | "embed-images" | "videos";
   done: number;
   total?: number;
@@ -1201,7 +1202,8 @@ export default function App() {
   });
   const [status, setStatus] = useState<Status | null>(null);
   const [starsProgress, setStarsProgress] = useState<StarsProgress | null>(null);
-  const [localProgress, setLocalProgress] = useState<LocalProgress | null>(null);
+  const [localJobs, setLocalJobs] = useState<LocalProgress[]>([]);
+  const localProgress = localJobs[0] ?? null;
   const [lastError, setLastError] = useState<string | null>(null);
   // the error a star sync put on screen, which its next progress may clear
   const syncErrorRef = useRef<string | null>(null);
@@ -2353,16 +2355,18 @@ export default function App() {
         if (mine != null) setLastError((cur) => (cur === mine ? null : cur));
         refreshStatus();
       }),
-      listen<LocalProgress>("local-progress", (e) => setLocalProgress(e.payload)),
-      listen("local-done", () => {
-        setLocalProgress(null);
+      listen<LocalProgress>("local-progress", ({ payload }) => {
+        setLocalJobs((jobs) => [payload, ...jobs.filter((job) => job.operation !== payload.operation)]);
+      }),
+      listen<{ operation?: LocalProgress["operation"] }>("local-done", ({ payload }) => {
+        if (payload.operation) setLocalJobs((jobs) => jobs.filter((job) => job.operation !== payload.operation));
         refreshStatus();
         refreshFolders();
         refreshResults();
       }),
-      listen<string>("local-error", (e) => {
-        setLocalProgress(null);
-        setLastError(e.payload);
+      listen<{ operation: LocalProgress["operation"]; message: string }>("local-error", ({ payload }) => {
+        setLocalJobs((jobs) => jobs.filter((job) => job.operation !== payload.operation));
+        setLastError(payload.message);
       }),
       listen("bookmarks-done", () => {
         refreshStatus();

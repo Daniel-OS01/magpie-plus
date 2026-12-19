@@ -55,13 +55,19 @@ struct AppState {
     model_status: Arc<StdMutex<String>>,
     siglip: Arc<StdMutex<Option<Siglip>>>,
     siglip_status: Arc<StdMutex<String>>,
-    /// All embedding vectors, resident; reloaded after every embed/sync pass.
+    /// All embedding vectors, resident; brought up to date after every
+    /// embed/sync pass (see `reload_store`). Empty for the first seconds
+    /// after launch, while `spawn_store_load` reads it.
     store: Arc<StdMutex<VectorStore>>,
     /// The folders that hold indexed files, for the folders scope (#24);
     /// worked out again only after a file came, went or moved.
     dirs: magpie_core::dir_search::Cache,
     sync_running: Arc<AtomicBool>,
+    /// A scan pass runs (see `start_local_index`); embedding is not part of it.
     local_indexing: Arc<AtomicBool>,
+    /// The file embed worker runs (see `spawn_file_embed`), and whether it
+    /// was asked to go round once more.
+    file_worker: Arc<StdMutex<FileWorker>>,
     video_indexing: Arc<AtomicBool>,
     /// Human-readable video-index problem ("" = fine), e.g. missing ffmpeg.
     video_note: Arc<StdMutex<String>>,
@@ -122,6 +128,41 @@ struct AppState {
     watched_folders: StdMutex<std::collections::HashSet<String>>,
 }
 
+#[derive(Default)]
+enum FileWorker {
+    #[default]
+    Idle,
+    Running,
+    RunAgain,
+}
+
+impl FileWorker {
+    fn request(&mut self) -> bool {
+        let start = matches!(self, Self::Idle);
+        *self = if start { Self::Running } else { Self::RunAgain };
+        start
+    }
+
+    fn finish_round(&mut self) -> bool {
+        let repeat = matches!(self, Self::RunAgain);
+        *self = if repeat { Self::Running } else { Self::Idle };
+        repeat
+    }
+}
+
+#[test]
+fn concurrent_file_requests_share_one_worker_and_schedule_one_followup() {
+    let worker = StdMutex::new(FileWorker::default());
+    std::thread::scope(|scope| {
+        let calls: Vec<_> = (0..8).map(|_| scope.spawn(|| worker.lock().unwrap().request())).collect();
+        assert_eq!(calls.into_iter().map(|h| h.join().unwrap()).filter(|b| *b).count(), 1);
+    });
+    let mut state = worker.lock().unwrap();
+    assert!(state.finish_round());
+    assert!(!state.finish_round());
+    assert!(state.request());
+}
+
 /// Take a model's lock for a pass that has to wait for it (the local index
 /// pass). While it waits, the long background passes end at their next
 /// batch and hand the model over (see `threads::want`).
@@ -153,13 +194,99 @@ fn run_yielding(
     }
 }
 
-/// Reload the resident vector store from the database.
+/// One store update at a time: a refresh that ran while the full load read
+/// could be overwritten by the load's older read, and the rows it took off
+/// `vec_dirty` would not come back.
+// One resident store per process. Only a successful full load enables deltas.
+static STORE_UPDATE: StdMutex<bool> = StdMutex::new(false);
+
+/// Read the whole vector store in the background, once, at launch. It was
+/// read before the window came up: 1.2 s at 137,000 chunks, and it grows
+/// with the folders. Until it is in, searches rank by keywords alone.
+fn spawn_store_load(db_path: PathBuf, store: Arc<StdMutex<VectorStore>>) {
+    std::thread::spawn(move || refresh_store(&db_path, &store, true));
+}
+
+/// Bring the resident vector store up to date: the files and images whose
+/// vectors changed, and the small kinds (repos, web, clips) reloaded whole.
 fn reload_store(db_path: &std::path::Path, store: &Arc<StdMutex<VectorStore>>) {
-    if let Ok(conn) = db::open(db_path) {
-        if let Ok(fresh) = VectorStore::load(&conn) {
-            *store.lock().unwrap() = fresh;
+    refresh_store(db_path, store, true);
+}
+
+/// [`reload_store`]; `small` false leaves the small kinds as they are (the
+/// file embed worker, after each batch). Each step is read without the
+/// store's lock, so a search waits only while it is put in.
+fn refresh_store(db_path: &std::path::Path, store: &Arc<StdMutex<VectorStore>>, small: bool) {
+    let mut loaded = STORE_UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = match db::open(db_path) {
+        Ok(c) => c,
+        Err(e) => return log::warn!("vector store refresh: {e:#}"),
+    };
+    update_store(&conn, store, &mut loaded, small);
+}
+
+fn update_store(
+    conn: &magpie_core::rusqlite::Connection,
+    store: &StdMutex<VectorStore>,
+    loaded: &mut bool,
+    small: bool,
+) {
+    if !*loaded {
+        let started = std::time::Instant::now();
+        match VectorStore::load(conn) {
+            Ok(fresh) => {
+                log::info!("vector store loaded in {} ms: {} file chunks, {} images",
+                    started.elapsed().as_millis(), fresh.file_chunks.len(), fresh.images.len());
+                *store.lock().unwrap() = fresh;
+                *loaded = true;
+            }
+            Err(e) => log::warn!("vector store load failed, retrying on next refresh: {e:#}"),
+        }
+        return;
+    }
+    loop {
+        match search::FilesDelta::read(conn) {
+            Ok(Some(delta)) => store.lock().unwrap().apply_files(delta),
+            Ok(None) => break,
+            Err(e) => {
+                log::warn!("vector store refresh: {e:#}");
+                break;
+            }
         }
     }
+    if small {
+        match VectorStore::read_small(conn) {
+            Ok(fresh) => store.lock().unwrap().apply_small(fresh),
+            Err(e) => log::warn!("vector store refresh: {e:#}"),
+        }
+    }
+}
+
+#[test]
+fn a_failed_initial_load_retries_fully_before_applying_deltas() {
+    let store = StdMutex::new(VectorStore::empty());
+    let mut loaded = false;
+    let uninitialized = magpie_core::rusqlite::Connection::open_in_memory().unwrap();
+    update_store(&uninitialized, &store, &mut loaded, true);
+    assert!(!loaded);
+    let conn = db::open_in_memory().unwrap();
+    conn.execute_batch(
+        "INSERT INTO folders(id, path) VALUES (1, '/w');
+         INSERT INTO files(id, folder_id, name, path, size, mtime)
+         VALUES (1, 1, 'example', '/w/example', 1, 1);",
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO file_chunks(file_id, model, chunk_idx, doc_hash, dim, vec)
+         VALUES (1, ?1, 0, 'h', 1, x'0000803f')",
+        [magpie_core::models::selected_text(&conn).unwrap().namespace],
+    ).unwrap();
+    conn.execute("DELETE FROM vec_dirty", []).unwrap();
+    update_store(&conn, &store, &mut loaded, false);
+    assert!(loaded);
+    assert_eq!(store.lock().unwrap().file_chunks.len(), 1);
+    conn.execute("DELETE FROM file_chunks", []).unwrap();
+    update_store(&conn, &store, &mut loaded, false);
+    assert_eq!(store.lock().unwrap().file_chunks.len(), 0);
 }
 
 fn err_str<E: std::fmt::Display>(e: E) -> String {
@@ -1175,7 +1302,8 @@ pub fn run() {
                     .unwrap_or(0u32);
                 let _ = clips::prune_clips_to_count(&conn, cap);
             }
-            let store = VectorStore::load(&conn).unwrap_or_else(|_| VectorStore::empty());
+            // read in the background once the state exists (spawn_store_load)
+            let store = Arc::new(StdMutex::new(VectorStore::empty()));
 
             // opened after `conn` so migrations have already run once; this
             // twin only ever reads (interactive searches), so a cancelled
@@ -1190,7 +1318,7 @@ pub fn run() {
                 search_db: AsyncMutex::new(search_conn),
                 search_interrupt,
                 search_gen: AtomicU64::new(0),
-                store: Arc::new(StdMutex::new(store)),
+                store: store.clone(),
                 dirs: Default::default(),
                 embedder: Arc::new(StdMutex::new(None)),
                 model_status: Arc::new(StdMutex::new("loading".into())),
@@ -1198,6 +1326,7 @@ pub fn run() {
                 siglip_status: Arc::new(StdMutex::new(IMAGE_MODEL_IDLE.into())),
                 sync_running: Arc::new(AtomicBool::new(false)),
                 local_indexing: Arc::new(AtomicBool::new(false)),
+                file_worker: Arc::default(),
                 video_indexing: Arc::new(AtomicBool::new(false)),
                 video_note: Arc::new(StdMutex::new(String::new())),
                 ffmpeg_status: Arc::new(StdMutex::new(String::new())),
@@ -1229,6 +1358,7 @@ pub fn run() {
                 watch_status: Arc::new(StdMutex::new(String::new())),
                 watched_folders: StdMutex::default(),
             });
+            spawn_store_load(app.state::<AppState>().db_path.clone(), store);
             if clipboard_enabled {
                 spawn_clip_watcher(app.handle().clone());
             }

@@ -527,7 +527,7 @@ impl<'a> Scan<'a> {
         if let Some(old) = self.known.get(&path_str) {
             if old.mtime == mtime && old.size == size {
                 if image && old.thumb_revision < FILE_THUMB_REVISION {
-                    let thumb = image::open(path).ok().and_then(|img| make_thumb(&img, FILE_THUMB_EDGE));
+                    let thumb = open_image(path).ok().and_then(|img| make_thumb(&img, FILE_THUMB_EDGE));
                     self.conn.execute(
                         "UPDATE files SET thumb = coalesce(?1, thumb), thumb_revision = ?2
                          WHERE id = ?3 AND path = ?4 AND mtime = ?5 AND size = ?6 AND thumb_revision < ?2",
@@ -546,7 +546,7 @@ impl<'a> Scan<'a> {
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase());
         let thumb = if image {
-            image::open(path).ok().and_then(|img| make_thumb(&img, FILE_THUMB_EDGE))
+            open_image(path).ok().and_then(|img| make_thumb(&img, FILE_THUMB_EDGE))
         } else {
             None
         };
@@ -1049,106 +1049,236 @@ pub fn file_chunk_hashes(conn: &Connection, namespace: &str) -> Result<HashMap<i
 }
 
 /// A file needs vectors when its text changed or the active model has none.
+#[cfg(test)]
 pub(crate) const TEXT_EMBED_PENDING: &str = "content IS NOT NULL AND (text_embed_dirty = 1
     OR NOT EXISTS(SELECT 1 FROM file_chunks c WHERE c.file_id = files.id AND c.model = ?1))";
 
-/// Embed every file whose content changed, one vector per chunk. Blocking;
-/// run via spawn_blocking. Returns the number of files (re-)embedded.
+/// Files an embed pass takes from the queue at a time; the resident store
+/// is brought up to date after each batch (see `batch_done`).
+const QUEUE_BATCH: usize = 32;
+
+/// Model failures on consecutive files that end a pass: one file the model
+/// cannot take is skipped (and tried again by the next pass) instead of
+/// holding up every file after it; a model that fails on all of them stops.
+const FAILURES_IN_A_ROW: usize = 3;
+
+/// A passage embedder: texts in, one vector each out.
+pub type EmbedPassages<'a> = dyn FnMut(&[String]) -> Result<Vec<Vec<f32>>> + 'a;
+
+/// Files waiting in the embed queue (see `db::file_upkeep`).
+pub fn embed_queue_len(conn: &Connection) -> Result<usize> {
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM embed_queue", [], |r| r.get(0))?;
+    Ok(n as usize)
+}
+
+/// Embed the files in the embed queue, one vector per chunk. Blocking; run
+/// via spawn_blocking. Returns the number of files (re-)embedded.
 pub fn embed_pending_files(
     conn: &Connection,
     embedder: &mut Embedder,
-    mut progress: impl FnMut(usize, usize),
+    progress: impl FnMut(usize, usize),
+    batch_done: impl FnMut(),
 ) -> Result<usize> {
-    use crate::threads::{self, Model};
-    let model = embedder.namespace();
-    let total = conn.query_row(
-        &format!("SELECT count(*) FROM files WHERE {TEXT_EMBED_PENDING}"),
-        [model],
-        |r| r.get::<_, i64>(0),
-    )? as usize;
-    let mut done = 0;
-    let mut cursor = 0;
-    let mut processed = 0usize;
+    embed_for_model(conn, embedder.namespace(), &mut |docs| embedder.embed_passages(docs), progress, batch_done)
+}
+
+/// [`embed_pending_files`] with any passage embedder (tests and benches
+/// pass their own). Memory stays at one file's text and vectors, whatever
+/// the size of the index.
+///
+/// The queue is walked once, wrapping after a previous failure cutoff. A file whose text changes
+/// while it is being embedded keeps its row (its `ver` moved), and the scan
+/// that changed it starts the next pass. `progress` gets (files taken from
+/// the queue, files in it at the start); `batch_done` runs after every
+/// [`QUEUE_BATCH`] files. A file the model fails on stays queued and the
+/// pass goes on; [`FAILURES_IN_A_ROW`] in a row end it with the error.
+pub fn embed_pending_files_with(
+    conn: &Connection,
+    embed: &mut EmbedPassages<'_>,
+    progress: impl FnMut(usize, usize),
+    batch_done: impl FnMut(),
+) -> Result<usize> {
+    embed_for_model(conn, crate::models::selected_text(conn)?.namespace, embed, progress, batch_done)
+}
+
+fn embed_for_model(
+    conn: &Connection,
+    model: &str,
+    embed: &mut EmbedPassages<'_>,
+    mut progress: impl FnMut(usize, usize),
+    mut batch_done: impl FnMut(),
+) -> Result<usize> {
+    // a reload wants the model, or another pass waits for it: end here, its
+    // catch-up pass resumes at this file. Checked per batch of passages, not
+    // per file, because one file can be thousands of chunks (the size cap
+    // goes up to unlimited).
+    let stop = || crate::threads::stopping(crate::threads::Model::Text);
+    let total = embed_queue_len(conn)?;
     progress(0, total);
-    while !threads::stopping(Model::Text) {
-        let pending = {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT id, name, path, content,
-                    (SELECT doc_hash FROM file_chunks
-                     WHERE file_id = files.id AND model = ?1 AND chunk_idx = 0)
-                 FROM files WHERE {TEXT_EMBED_PENDING} AND id > ?2
-                 ORDER BY id LIMIT 8",
-            ))?;
-            let rows = stmt.query_map(params![model, cursor], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?))
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        if pending.is_empty() {
+    let (mut taken, mut embedded, mut failed) = (0usize, 0usize, 0usize);
+    // Resume beyond a failing prefix, then wrap once to retry earlier rows.
+    const CURSOR: &str = "embed_retry_after";
+    let start = crate::db::meta_get(conn, CURSOR)?.map(|s| s.parse::<i64>()).transpose()?.unwrap_or(i64::MIN);
+    let mut after = start;
+    let mut wrapped = start == i64::MIN;
+    let mut upper = i64::MAX;
+    loop {
+        let batch: Vec<(i64, i64)> = conn
+            .prepare_cached("SELECT file_id, ver FROM embed_queue WHERE file_id > ?1 AND file_id <= ?3 ORDER BY file_id LIMIT ?2")?
+            .query_map(params![after, QUEUE_BATCH as i64, upper], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        // A switch bumps queued versions transactionally. A batch read
+        // after the switch must also reject the previous encoder.
+        if crate::models::selected_text(conn)?.namespace != model {
             break;
         }
-        for (id, name, path, content, existing_hash) in pending {
-            if threads::stopping(Model::Text) {
-                return Ok(done);
-            }
-            cursor = id;
-            let hash = embed::doc_hash(&format!("{name}\n{path}\n{content}"));
-            let mut vectors = Vec::new();
-            if existing_hash.as_deref() != Some(hash.as_str()) {
-                let mut chunks = chunk_text(&content);
-                if chunks.is_empty() {
-                    chunks.push(String::new());
-                }
-                for batch in chunks.chunks(EMBED_BATCH) {
-                    if threads::stopping(Model::Text) {
-                        return Ok(done);
-                    }
-                    let docs: Vec<_> = batch.iter().map(|chunk| format!("{name}\n{path}\n{chunk}")).collect();
-                    vectors.extend(embedder.embed_passages(&docs)?);
-                }
-                anyhow::ensure!(vectors.len() == chunks.len(), "incomplete file embeddings");
-            }
-            if threads::stopping(Model::Text) {
-                return Ok(done);
-            }
-            let tx = crate::db::write_tx(conn)?;
-            // OCR or a flush of filesystem events may have replaced this file
-            // while its vectors were being computed.
-            if tx.execute(
-                "UPDATE files SET text_embed_dirty = 0
-                 WHERE id = ?1 AND name = ?2 AND path = ?3 AND content = ?4
-                   AND (?5 IS NULL OR EXISTS(SELECT 1 FROM file_chunks
-                        WHERE file_id = ?1 AND model = ?6 AND chunk_idx = 0 AND doc_hash = ?5))",
-                params![id, name, path, content, vectors.is_empty().then_some(hash.as_str()), model],
-            )? == 0 {
+        let Some(&(last, _)) = batch.last() else {
+            if !wrapped {
+                wrapped = true;
+                after = i64::MIN;
+                upper = start;
                 continue;
             }
-            if !vectors.is_empty() {
-                tx.execute("DELETE FROM file_chunks WHERE file_id = ?1 AND model = ?2", params![id, model])?;
-                for (idx, vec) in vectors.iter().enumerate() {
-                    let bytes: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
-                    tx.execute(
-                        "INSERT INTO file_chunks(file_id, model, chunk_idx, doc_hash, dim, vec)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        params![id, model, idx as i64, hash, vec.len() as i64, bytes],
-                    )?;
-                }
-                done += 1;
+            if start != i64::MIN {
+                conn.execute("DELETE FROM meta WHERE key = ?1", [CURSOR])?;
             }
-            tx.commit()?;
-            processed += 1;
-            if processed.is_multiple_of(4) || processed == total {
-                progress(processed, total);
+            break;
+        };
+        after = last;
+        for (id, ver) in batch {
+            if stop() {
+                batch_done();
+                return Ok(embedded);
+            }
+            match embed_one_file(conn, id, ver, model, embed, &stop)? {
+                Embedded::Stopped => {
+                    batch_done();
+                    return Ok(embedded);
+                }
+                Embedded::Failed(e) => {
+                    failed += 1;
+                    if failed >= FAILURES_IN_A_ROW {
+                        crate::db::meta_set(conn, CURSOR, &id.to_string())?;
+                        batch_done();
+                        return Err(e);
+                    }
+                    log::warn!("{e:#}; left queued for the next pass");
+                }
+                Embedded::Written => {
+                    embedded += 1;
+                    failed = 0;
+                }
+                Embedded::Nothing => failed = 0,
+            }
+            taken += 1;
+            if taken.is_multiple_of(4) || taken == total {
+                // files queued behind the walk meanwhile can take it past
+                progress(taken, total.max(taken));
             }
         }
+        batch_done();
     }
-    // drop chunks for deleted files
-    conn.execute(
-        "DELETE FROM file_chunks WHERE file_id NOT IN (SELECT id FROM files)",
-        [],
-    )?;
-    Ok(done)
+    Ok(embedded)
+}
+
+enum Embedded {
+    /// New vectors stored.
+    Written,
+    /// Taken off the queue with no model run: its vectors already match its
+    /// text, it has no text any more (its vectors go), or it is gone.
+    Nothing,
+    /// Stopped before its vectors were complete: nothing stored, still queued.
+    Stopped,
+    /// The model failed on its text: nothing stored, still queued.
+    Failed(anyhow::Error),
+}
+
+/// One queued file: compare, embed, store. The row leaves the queue in the
+/// same transaction that stores the vectors, and only at the `ver` that was
+/// read, so a newer text is never marked done by an older one's vectors.
+fn embed_one_file(
+    conn: &Connection,
+    id: i64,
+    ver: i64,
+    model: &str,
+    embed: &mut EmbedPassages<'_>,
+    stop: &dyn Fn() -> bool,
+) -> Result<Embedded> {
+    let dequeue = "DELETE FROM embed_queue WHERE file_id = ?1 AND ver = ?2";
+    let row: Option<(String, String, Option<String>)> = conn
+        .prepare_cached("SELECT name, path, content FROM files WHERE id = ?1")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((name, path, content)) = row else {
+        conn.execute(dequeue, params![id, ver])?; // the delete cascades; harmless
+        return Ok(Embedded::Nothing);
+    };
+    // images (content NULL) live in the SigLIP space, not here; a file whose
+    // text went away (now over the size cap, say) loses its old vectors
+    let Some(content) = content else {
+        let tx = crate::db::write_tx(conn)?;
+        if tx.execute(dequeue, params![id, ver])? == 1 {
+            tx.execute("DELETE FROM file_chunks WHERE file_id = ?1", [id])?;
+        }
+        tx.commit()?;
+        return Ok(Embedded::Nothing);
+    };
+    // of the text, not of how it is cut: a change to `chunk_text` must queue
+    // every file again (a migration), or only files edited later get it
+    let hash = embed::doc_hash(&format!("{name}\n{path}\n{content}"));
+    // every chunk of a file carries the same per-file hash
+    let stored: Option<String> = conn
+        .prepare_cached("SELECT doc_hash FROM file_chunks WHERE file_id = ?1 AND model = ?2 LIMIT 1")?
+        .query_row(params![id, model], |r| r.get(0))
+        .optional()?;
+    if stored.as_deref() == Some(hash.as_str()) {
+        conn.execute(dequeue, params![id, ver])?;
+        return Ok(Embedded::Nothing);
+    }
+    let mut chunks = chunk_text(&content);
+    drop(content);
+    if chunks.is_empty() {
+        chunks.push(String::new()); // name+path still embeds
+    }
+    let docs: Vec<String> = chunks.iter().map(|c| format!("{name}\n{path}\n{c}")).collect();
+    drop(chunks);
+    let mut vecs = Vec::with_capacity(docs.len());
+    for batch in docs.chunks(EMBED_BATCH) {
+        if stop() {
+            return Ok(Embedded::Stopped);
+        }
+        match embed(batch) {
+            Ok(v) if v.len() == batch.len() => {
+                let dim = vecs.first().map_or_else(|| v[0].len(), Vec::len);
+                if dim == 0 || v.iter().any(|row| row.len() != dim || !row.iter().all(|x| x.is_finite())) {
+                    return Ok(Embedded::Failed(anyhow::anyhow!("invalid file embeddings")));
+                }
+                vecs.extend(v);
+            }
+            Ok(_) => return Ok(Embedded::Failed(anyhow::anyhow!("incomplete file embeddings"))),
+            Err(e) => return Ok(Embedded::Failed(e.context(format!("embedding {path}")))),
+        }
+    }
+    // one transaction per file: a crash mid-write must never leave a file
+    // with the new hash but only some of its chunks (it would never heal)
+    let tx = crate::db::write_tx(conn)?;
+    if tx.execute(dequeue, params![id, ver])? == 0 {
+        // changed or removed while it was embedded: the newer text stays queued
+        return Ok(Embedded::Nothing);
+    }
+    tx.execute("DELETE FROM file_chunks WHERE file_id = ?1 AND model = ?2", params![id, model])?;
+    {
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO file_chunks(file_id, model, chunk_idx, doc_hash, dim, vec) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for (idx, vec) in vecs.iter().enumerate() {
+            let bytes: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
+            insert.execute(params![id, model, idx as i64, hash, vec.len() as i64, bytes])?;
+        }
+    }
+    tx.execute("UPDATE files SET text_embed_dirty = 0 WHERE id = ?1 AND text_embed_dirty != 0", [id])?;
+    tx.commit()?;
+    Ok(Embedded::Written)
 }
 
 /// All chunk vectors as (file_id, vec); file_id repeats across its chunks.
@@ -1173,6 +1303,12 @@ pub fn all_file_chunk_embeddings(conn: &Connection, namespace: &str) -> Result<V
 
 // ---------- image embeddings (SigLIP space) ----------
 
+/// Some downloads keep a JPEG or PNG suffix even when the server sends
+/// WebP. Prefer the signature, retaining the extension for unknown headers.
+pub(crate) fn open_image(path: &Path) -> image::ImageResult<image::DynamicImage> {
+    image::ImageReader::open(path)?.with_guessed_format()?.decode()
+}
+
 fn image_doc_hash(path: &str, mtime: i64, size: i64) -> String {
     embed::doc_hash(&format!("{path}|{mtime}|{size}"))
 }
@@ -1180,7 +1316,7 @@ fn image_doc_hash(path: &str, mtime: i64, size: i64) -> String {
 /// Large JPEG preview (bounded by `max` px) of an image file, base64 — the
 /// preview pane re-reads the disk for more detail than the stored thumbnails.
 pub fn preview_b64_for(path: &Path, max: u32) -> Option<String> {
-    jpeg_b64(&image::open(path).ok()?.thumbnail(max, max))
+    jpeg_b64(&open_image(path).ok()?.thumbnail(max, max))
 }
 
 /// An image clip's preview from its stored bytes: at most `max` pixels a
@@ -1208,7 +1344,7 @@ fn jpeg_b64(img: &image::DynamicImage) -> Option<String> {
 /// a query image in the UI. Not stored.
 pub fn thumb_b64_for(path: &Path) -> Option<String> {
     use base64::Engine;
-    let img = image::open(path).ok()?;
+    let img = open_image(path).ok()?;
     make_thumb(&img, 96).map(|b| base64::engine::general_purpose::STANDARD.encode(b))
 }
 
@@ -1337,7 +1473,7 @@ pub fn embed_pending_images(
         if crate::threads::stopping(crate::threads::Model::Image) {
             break; // a reload wants the model; its catch-up pass resumes here
         }
-        match image::open(Path::new(path)) {
+        match open_image(Path::new(path)) {
             Ok(img) => {
                 match siglip.embed_dynamic(img) {
                     Ok(vec) => put_image_embedding(conn, namespace, *id, hash, &vec)?,
@@ -1847,6 +1983,16 @@ pub fn newest_in(dir: &Path, limit: usize) -> Vec<RecentFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mismatched_image_extension_still_produces_a_preview() {
+        let path = std::env::temp_dir().join(format!("magpie-header-{}.jpg", std::process::id()));
+        image::RgbImage::new(16, 16).save_with_format(&path, image::ImageFormat::WebP).unwrap();
+        assert!(image::open(&path).is_err());
+        assert!(thumb_b64_for(&path).is_some());
+        assert!(preview_b64_for(&path, 32).is_some());
+        std::fs::remove_file(path).unwrap();
+    }
 
     /// An image clip's preview (#27): a large stored JPEG comes back at most
     /// `max` a side, its shape kept; a small one keeps its size; bytes that

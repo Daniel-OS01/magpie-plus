@@ -283,7 +283,7 @@ impl Siglip {
 
     /// Embed one image file. L2-normalized. Errors on unreadable/corrupt files.
     pub fn embed_image(&mut self, path: &Path) -> Result<Vec<f32>> {
-        let img = image::open(path)?;
+        let img = crate::files::open_image(path)?;
         self.embed_dynamic(img)
     }
 
@@ -361,6 +361,15 @@ fn loads_both_sessions_from_local_fixtures() {
     const MODEL: &[u8] = &[8, 8, 58, 58, 10, 16, 10, 1, 120, 18, 1, 121, 34, 8, 73, 100, 101, 110, 116, 105, 116, 121, 18, 4, 116, 101, 115, 116, 90, 15, 10, 1, 120, 18, 10, 10, 8, 8, 1, 18, 4, 10, 2, 8, 1, 98, 15, 10, 1, 121, 18, 10, 10, 8, 8, 1, 18, 4, 10, 2, 8, 1, 66, 2, 16, 13];
     let dir = std::env::temp_dir().join(format!("magpie-siglip-test-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if self.0.exists() {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
     let paths = ModelPaths {
         text: dir.join("text.onnx"),
         vision: dir.join("vision.onnx"),
@@ -372,7 +381,18 @@ fn loads_both_sessions_from_local_fixtures() {
     std::fs::write(&paths.vision, MODEL).unwrap();
     std::fs::write(&paths.tokenizer, r#"{"model":{"type":"WordLevel","vocab":{"</s>":0},"unk_token":"</s>"}}"#).unwrap();
     std::fs::write(&paths.preprocessor, "{}").unwrap();
-    let loaded = Siglip::from_paths(paths, 1, IMAGE_EMBED_MODEL_ID);
-    std::fs::remove_dir_all(dir).unwrap();
-    assert_eq!(loaded.unwrap().pad_id, 0);
+    let loaded = Siglip::from_paths(paths, 1, IMAGE_EMBED_MODEL_ID).unwrap();
+    assert_eq!(loaded.pad_id, 0);
+    drop(loaded);
+
+    // Windows may briefly keep a model file open after session teardown.
+    for attempt in 0..=5 {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => break,
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) && attempt < 5 => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => panic!("failed to remove SigLIP fixtures: {e}"),
+        }
+    }
 }
