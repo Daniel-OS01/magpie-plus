@@ -690,16 +690,17 @@ pub(crate) fn start_local_index(app: AppHandle, scope: Scope) -> bool {
             let conn = db::open(&db_path)?;
             let scan_app = app2.clone();
             let progress = move |scanned| {
-                let _ = scan_app.emit("local-progress", json!({ "stage": "scan", "done": scanned }));
+                let _ = scan_app.emit("local-progress", json!({ "operation": "scan", "stage": "scan", "done": scanned }));
             };
             let report = match &scope {
-                Scope::All => files::index_folders(&conn, progress)?,
-                Scope::Paths(paths) => files::index_changed(&conn, paths, progress)?,
+                Scope::All => files::index_folders(&conn, progress),
+                Scope::Paths(paths) => files::index_changed(&conn, paths, progress),
             };
             // files the scan removed take their vectors with them: out of
             // the store now, not after the embed worker's next batch
             refresh_store(&db_path, &store, false);
-            Ok(json!({ "report": report }))
+            let report = report?;
+            Ok(json!({ "report": report, "operation": "scan" }))
         })
         .await;
         running.store(false, Ordering::SeqCst);
@@ -720,11 +721,11 @@ pub(crate) fn start_local_index(app: AppHandle, scope: Scope) -> bool {
             }
             Ok(Err(e)) => {
                 log::warn!("local index failed: {e:#}");
-                let _ = app.emit("local-error", e.to_string());
+                let _ = app.emit("local-error", json!({ "operation": "scan", "message": e.to_string() }));
             }
             Err(e) => {
                 log::warn!("local index task panicked: {e}");
-                let _ = app.emit("local-error", e.to_string());
+                let _ = app.emit("local-error", json!({ "operation": "scan", "message": e.to_string() }));
             }
         }
     });
@@ -739,14 +740,11 @@ pub(crate) fn start_local_index(app: AppHandle, scope: Scope) -> bool {
 /// that waits for it (`threads::want`) and takes it back after.
 pub(crate) fn spawn_file_embed(app: AppHandle) {
     let state = app.state::<AppState>();
-    state.file_embed_again.store(true, Ordering::SeqCst);
-    if state.file_embedding.swap(true, Ordering::SeqCst) {
-        return; // the running worker sees `again` and goes round once more
+    let worker = state.file_worker.clone();
+    if !worker.lock().unwrap().request() {
+        return;
     }
-    let running = state.file_embedding.clone();
-    let again = state.file_embed_again.clone();
     tauri::async_runtime::spawn_blocking(move || loop {
-        again.store(false, Ordering::SeqCst);
         match embed_files_round(&app) {
             // only a round that showed progress closes it; an idle round
             // after every watcher pass would refresh the results again
@@ -757,16 +755,10 @@ pub(crate) fn spawn_file_embed(app: AppHandle) {
             }
             Err(e) => {
                 log::warn!("file embedding failed: {e:#}");
-                let _ = app.emit("local-error", e.to_string());
+                let _ = app.emit("local-error", json!({ "operation": "files", "message": e.to_string() }));
             }
         }
-        if again.load(Ordering::SeqCst) {
-            continue;
-        }
-        running.store(false, Ordering::SeqCst);
-        // a call that came between the check and the store saw the worker
-        // running and left: take its turn here
-        if !again.load(Ordering::SeqCst) || running.swap(true, Ordering::SeqCst) {
+        if !worker.lock().unwrap().finish_round() {
             break;
         }
     });
@@ -783,26 +775,31 @@ fn embed_files_round(app: &AppHandle) -> Result<(serde_json::Value, bool)> {
     let show = |stage: &str, done: usize, total: usize| {
         if total > 0 {
             shown.set(true);
-            let _ = app.emit("local-progress", json!({ "stage": stage, "done": done, "total": total }));
+            let _ = app.emit("local-progress", json!({ "operation": "files", "stage": stage, "done": done, "total": total }));
         }
     };
-    let embedded = run_yielding(Model::Text, || {
-        let mut guard = state.embedder.lock().unwrap();
-        let Some(e) = guard.as_mut() else { return Ok(0) }; // the model's catch-up calls again
-        files::embed_pending_files(
-            &conn,
-            e,
-            |done, total| show("embed", done, total),
-            || refresh_store(&db_path, &store, false),
-        )
-    })?;
-    let images = run_yielding(Model::Image, || {
-        let mut guard = state.siglip.lock().unwrap();
-        let Some(s) = guard.as_mut() else { return Ok(0) }; // its catch-up runs after its init
-        files::embed_pending_images(&conn, s, |done, total| show("embed-images", done, total))
-    })?;
+    let result = (|| -> Result<_> {
+        let embedded = run_yielding(Model::Text, || {
+            let mut guard = lock_model(&state.embedder, Model::Text);
+            let Some(e) = guard.as_mut() else { return Ok(0) }; // the model's catch-up calls again
+            files::embed_pending_files(
+                &conn,
+                e,
+                |done, total| show("embed", done, total),
+                || refresh_store(&db_path, &store, false),
+            )
+        })?;
+        let images = run_yielding(Model::Image, || {
+            let mut guard = lock_model(&state.siglip, Model::Image);
+            let Some(s) = guard.as_mut() else { return Ok(0) }; // its catch-up runs after its init
+            files::embed_pending_images(&conn, s, |done, total| show("embed-images", done, total))
+        })?;
+        Ok((embedded, images))
+    })();
+    // A later failure must not hide earlier commits from search.
     refresh_store(&db_path, &store, false);
-    Ok((json!({ "embedded": embedded, "images": images }), shown.get()))
+    let (embedded, images) = result?;
+    Ok((json!({ "operation": "files", "embedded": embedded, "images": images }), shown.get()))
 }
 
 // ---------- sync orchestration ----------

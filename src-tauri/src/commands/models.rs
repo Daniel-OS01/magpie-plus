@@ -114,7 +114,7 @@ pub(crate) fn spawn_video_index(app: AppHandle) {
                 }
                 let _ = app.emit(
                     "local-progress",
-                    json!({ "stage": "videos", "done": done, "total": total }),
+                    json!({ "operation": "videos", "stage": "videos", "done": done, "total": total }),
                 );
                 // hold the model only per video; skip (retry next pass) if a
                 // bulk image embed owns it right now
@@ -151,15 +151,15 @@ pub(crate) fn spawn_video_index(app: AppHandle) {
                 *note.lock().unwrap() = String::new();
                 if n > 0 {
                     reload_store(&db_path, &store);
-                    let _ = app.emit("local-done", json!({ "videos": n }));
                     // fresh shots may need frame OCR (no-op when OCR is off)
                     spawn_ocr_index(app.clone());
                 }
+                let _ = app.emit("local-done", json!({ "operation": "videos", "videos": n }));
             }
             Err(e) => {
                 *note.lock().unwrap() = e.to_string();
                 log::warn!("video indexing failed: {e:#}");
-                let _ = app.emit("local-error", format!("video indexing: {e}"));
+                let _ = app.emit("local-error", json!({ "operation": "videos", "message": format!("video indexing: {e}") }));
             }
         }
         running.store(false, Ordering::SeqCst);
@@ -1039,12 +1039,12 @@ pub(crate) fn spawn_siglip_init(app: AppHandle) {
                     let conn = db::open(&catchup_path)?;
                     // rounds that give the model to a waiting index pass
                     run_yielding(magpie_core::threads::Model::Image, || {
-                        match siglip.lock().unwrap().as_mut() {
+                        match lock_model(&siglip, magpie_core::threads::Model::Image).as_mut() {
                             Some(s) => files::embed_pending_images(&conn, s, |done, total| {
                                 if total > 0 {
                                     let _ = app2.emit(
                                         "local-progress",
-                                        json!({ "stage": "embed-images", "done": done, "total": total }),
+                                        json!({ "operation": "image-catchup", "stage": "embed-images", "done": done, "total": total }),
                                     );
                                 }
                             }),
@@ -1054,7 +1054,7 @@ pub(crate) fn spawn_siglip_init(app: AppHandle) {
                 })
                 .await;
                 reload_store(&db_path, &store);
-                let _ = app.emit("local-done", json!({ "catchup": true }));
+                let _ = app.emit("local-done", json!({ "operation": "image-catchup", "catchup": true }));
                 if let Ok(Ok(n)) = done {
                     if n > 0 {
                         let _ = app.emit("embed-caught-up", n);

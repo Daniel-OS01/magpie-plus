@@ -186,8 +186,13 @@ fn a_file_the_model_fails_on_is_skipped_and_kept_and_many_in_a_row_stop_the_pass
     for i in 0..4 {
         add(&conn, &format!("/w/more{i}"), Some("more"));
     }
-    let mut broken = |_: &[String]| -> anyhow::Result<Vec<Vec<f32>>> { anyhow::bail!("no model") };
+    let mut calls = 0;
+    let mut broken = |_: &[String]| -> anyhow::Result<Vec<Vec<f32>>> {
+        calls += 1;
+        anyhow::bail!("no model")
+    };
     let err = files::embed_pending_files_with(&conn, &mut broken, |_, _| {}, || {}).unwrap_err();
+    assert_eq!(calls, 3);
     assert!(format!("{err:#}").contains("no model"), "{err:#}");
     assert_eq!(files::embed_queue_len(&conn).unwrap(), 5, "nothing taken off the queue");
 }
@@ -350,4 +355,40 @@ fn incomplete_inference_never_marks_a_file_done() {
     assert_eq!(chunk_rows(&conn, id), 0);
     assert_eq!(files::embed_queue_len(&conn).unwrap(), 1);
     assert_eq!(pass(&conn, &Cell::new(0)), 1);
+}
+
+#[test]
+fn retry_pass_reaches_good_files_after_three_failures_and_wraps() {
+    let conn = mem();
+    for i in 0..3 {
+        add(&conn, &format!("/w/bad{i}"), Some("poison"));
+    }
+    let good = add(&conn, "/w/good", Some("fine"));
+    let mut picky = |docs: &[String]| {
+        anyhow::ensure!(!docs[0].contains("poison"), "bad file");
+        Ok(docs.iter().map(|d| vec_of(d)).collect())
+    };
+    for expected in [0, 1] {
+        files::embed_pending_files_with(&conn, &mut picky, |_, _| {}, || {}).unwrap_err();
+        assert_eq!(chunk_rows(&conn, good), expected);
+    }
+    assert_eq!(files::embed_queue_len(&conn).unwrap(), 3);
+    assert_eq!(pass(&conn, &Cell::new(0)), 3);
+    assert_eq!(files::embed_queue_len(&conn).unwrap(), 0);
+}
+
+#[test]
+fn malformed_vectors_leave_the_whole_file_queued() {
+    let conn = mem();
+    let id = add(&conn, "/w/bad", Some(&"line of text\n".repeat(8000)));
+    for bad in [vec![], vec![f32::NAN], vec![1.0, 2.0]] {
+        let mut model = |docs: &[String]| {
+            let mut rows = vec![vec![1.0]; docs.len()];
+            rows[0] = bad.clone();
+            Ok(rows)
+        };
+        assert_eq!(files::embed_pending_files_with(&conn, &mut model, |_, _| {}, || {}).unwrap(), 0);
+        assert_eq!(chunk_rows(&conn, id), 0);
+        assert_eq!(files::embed_queue_len(&conn).unwrap(), 1);
+    }
 }

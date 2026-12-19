@@ -361,6 +361,15 @@ fn loads_both_sessions_from_local_fixtures() {
     const MODEL: &[u8] = &[8, 8, 58, 58, 10, 16, 10, 1, 120, 18, 1, 121, 34, 8, 73, 100, 101, 110, 116, 105, 116, 121, 18, 4, 116, 101, 115, 116, 90, 15, 10, 1, 120, 18, 10, 10, 8, 8, 1, 18, 4, 10, 2, 8, 1, 98, 15, 10, 1, 121, 18, 10, 10, 8, 8, 1, 18, 4, 10, 2, 8, 1, 66, 2, 16, 13];
     let dir = std::env::temp_dir().join(format!("magpie-siglip-test-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if self.0.exists() {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
     let paths = ModelPaths {
         text: dir.join("text.onnx"),
         vision: dir.join("vision.onnx"),

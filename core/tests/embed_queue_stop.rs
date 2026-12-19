@@ -11,6 +11,7 @@ fn a_pass_stopped_mid_file_leaves_it_queued_and_the_next_one_finishes_it() {
     conn.execute("INSERT INTO folders(path) VALUES ('/w')", []).unwrap();
     // many batches of passages: the pass checks the flag between them
     let long = "line of text\n".repeat(8000);
+    let expected = files::chunk_text(&long).len();
     conn.execute(
         "INSERT INTO files(folder_id, path, name, size, mtime, content) VALUES (1, '/w/long', 'long', 1, 1, ?1)",
         params![long],
@@ -32,6 +33,7 @@ fn a_pass_stopped_mid_file_leaves_it_queued_and_the_next_one_finishes_it() {
     let mut model = |docs: &[String]| Ok(docs.iter().map(|_| vec![1.0f32]).collect());
     assert_eq!(files::embed_pending_files_with(&conn, &mut model, |_, _| {}, || {}).unwrap(), 1);
     let rows: i64 = conn.query_row("SELECT COUNT(*) FROM file_chunks", [], |r| r.get(0)).unwrap();
-    assert!(rows > 16, "every chunk stored: {rows}");
+    assert!(expected > 16);
+    assert_eq!(rows as usize, expected);
     assert_eq!(files::embed_queue_len(&conn).unwrap(), 0);
 }

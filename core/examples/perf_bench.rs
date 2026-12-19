@@ -12,8 +12,10 @@ use std::time::Instant;
 
 use magpie_core::{db, files, search};
 
-/// Peak working set and private bytes of this process while `f` runs, in MB.
-fn with_peak<T>(f: impl FnOnce() -> T) -> (T, u64, u64) {
+const MEMORY: &str = if cfg!(windows) { "private" } else { "virtual" };
+
+/// Return the operation time separately from sampler startup and shutdown.
+fn with_peak<T>(f: impl FnOnce() -> T) -> (T, f64, u64, u64) {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     let done = Arc::new(AtomicBool::new(false));
     let (ws, private) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
@@ -39,11 +41,13 @@ fn with_peak<T>(f: impl FnOnce() -> T) -> (T, u64, u64) {
             }
         })
     };
+    let started = Instant::now();
     let out = f();
+    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
     done.store(true, Ordering::SeqCst);
     sampler.join().unwrap();
     let mb = |a: &AtomicU64| a.load(Ordering::SeqCst) / (1 << 20);
-    (out, mb(&ws), mb(&private))
+    (out, elapsed, mb(&ws), mb(&private))
 }
 
 fn median_ms(mut f: impl FnMut(), runs: usize) -> f64 {
@@ -73,6 +77,19 @@ fn unit_vec(seed: u64, dim: usize) -> Vec<f32> {
     v
 }
 
+fn query_vector(conn: &magpie_core::rusqlite::Connection) -> anyhow::Result<Vec<f32>> {
+    Ok(unit_vec(7, magpie_core::models::selected_text(conn)?.dim))
+}
+
+#[test]
+fn benchmark_queries_match_each_text_space() {
+    let conn = db::open_in_memory().unwrap();
+    for model in magpie_core::models::TEXT_MODELS {
+        db::meta_set(&conn, magpie_core::models::TEXT_MODEL_META, model.key).unwrap();
+        assert_eq!(query_vector(&conn).unwrap().len(), model.dim);
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let what = args.first().map(String::as_str).unwrap_or("");
@@ -81,57 +98,57 @@ fn main() -> anyhow::Result<()> {
             // until the pass first asks the model for vectors; the stand-in
             // model then stops it
             let conn = db::open(std::path::Path::new(&args[1]))?;
+            let dim = magpie_core::models::selected_text(&conn)?.dim;
             println!("queue: {} files", files::embed_queue_len(&conn)?);
             let t = Instant::now();
             let mut first: Option<f64> = None;
             let mut fake = |docs: &[String]| {
                 first.get_or_insert(t.elapsed().as_secs_f64() * 1000.0);
                 magpie_core::threads::stop(magpie_core::threads::Model::Text);
-                Ok(docs.iter().map(|_| unit_vec(1, 384)).collect())
+                Ok(docs.iter().map(|_| unit_vec(1, dim)).collect())
             };
-            let (r, ws, private) = with_peak(|| files::embed_pending_files_with(&conn, &mut fake, |_, _| {}, || {}));
+            let (r, _, ws, private) = with_peak(|| files::embed_pending_files_with(&conn, &mut fake, |_, _| {}, || {}));
             r?;
             magpie_core::threads::resume(magpie_core::threads::Model::Text);
             println!(
-                "prepass: first model run after {:.0} ms, peak working set {ws} MB, private {private} MB",
+                "prepass: first model run after {:.0} ms, peak working set {ws} MB, {MEMORY} {private} MB",
                 first.unwrap_or(f64::NAN)
             );
         }
         "watcher" => {
             // a watcher pass after one file was saved: the queue holds it alone
             let conn = db::open(std::path::Path::new(&args[1]))?;
+            let dim = magpie_core::models::selected_text(&conn)?.dim;
             conn.execute("DELETE FROM embed_queue", [])?;
             conn.execute(
                 "UPDATE files SET content = content || ' saved' WHERE id = (SELECT MIN(id) FROM files WHERE content IS NOT NULL)",
                 [],
             )?;
-            let mut fake = |docs: &[String]| Ok(docs.iter().map(|_| unit_vec(1, 384)).collect());
-            let t = Instant::now();
-            let (n, ws, private) = with_peak(|| files::embed_pending_files_with(&conn, &mut fake, |_, _| {}, || {}));
+            let mut fake = |docs: &[String]| Ok(docs.iter().map(|_| unit_vec(1, dim)).collect());
+            let (n, elapsed, ws, private) = with_peak(|| files::embed_pending_files_with(&conn, &mut fake, |_, _| {}, || {}));
             println!(
-                "watcher pass: {} file embedded, {:.0} ms, peak working set {ws} MB, private {private} MB",
+                "watcher pass: {} file embedded, {:.0} ms, peak working set {ws} MB, {MEMORY} {private} MB",
                 n?,
-                t.elapsed().as_secs_f64() * 1000.0
+                elapsed
             );
         }
         "load" => {
             let conn = db::open(std::path::Path::new(&args[1]))?;
-            let (_, ws0, p0) = with_peak(|| ());
-            let t = Instant::now();
-            let (store, ws, private) = with_peak(|| search::VectorStore::load(&conn));
+            let (_, _, ws0, p0) = with_peak(|| ());
+            let (store, elapsed, ws, private) = with_peak(|| search::VectorStore::load(&conn));
             let store = store?;
             println!(
-                "load: {} file chunks, {:.0} ms, peak working set {ws} MB (+{}), private {private} MB (+{})",
+                "load: {} file chunks, {:.0} ms, peak working set {ws} MB ({:+}), {MEMORY} {private} MB ({:+})",
                 store.file_chunks.len(),
-                t.elapsed().as_secs_f64() * 1000.0,
-                ws - ws0,
-                private - p0
+                elapsed,
+                ws as i64 - ws0 as i64,
+                private as i64 - p0 as i64
             );
         }
         "search" => {
             let conn = db::open(std::path::Path::new(&args[1]))?;
             let store = search::VectorStore::load(&conn)?;
-            let qvec = unit_vec(7, 384);
+            let qvec = query_vector(&conn)?;
             let queries = ["c", "co", "con", "contract", "agreement term", "合同", "季度报告", "zzqxv"];
             for q in queries {
                 let fts = median_ms(
@@ -213,10 +230,10 @@ fn main() -> anyhow::Result<()> {
         "synth-old" => {
             // the per-vector layout and scan the store had before
             let n: usize = args[1].parse()?;
-            let (pairs, ws, private) = with_peak(|| {
+            let (pairs, _, ws, private) = with_peak(|| {
                 (0..n).map(|i| ((i / 16) as i64, unit_vec(i as u64 + 1, 384))).collect::<Vec<_>>()
             });
-            println!("synth-old: {n} chunks, peak working set {ws} MB, private {private} MB");
+            println!("synth-old: {n} chunks, peak working set {ws} MB, {MEMORY} {private} MB");
             let qvec = unit_vec(7, 384);
             let scan = median_ms(
                 || {
@@ -230,7 +247,7 @@ fn main() -> anyhow::Result<()> {
             let n: usize = args[1].parse()?;
             let dim = 384;
             let per_file = 16;
-            let (store, ws, private) = with_peak(|| {
+            let (store, _, ws, private) = with_peak(|| {
                 let mut store = search::VectorStore::empty();
                 let mut buf = Vec::with_capacity(per_file * dim);
                 for i in 0..n {
@@ -241,7 +258,7 @@ fn main() -> anyhow::Result<()> {
                 }
                 store
             });
-            println!("synth: {} chunks, peak working set {ws} MB, private {private} MB", store.file_chunks.len());
+            println!("synth: {} chunks, peak working set {ws} MB, {MEMORY} {private} MB", store.file_chunks.len());
             let qvec = unit_vec(7, dim);
             let scan = median_ms(
                 || {

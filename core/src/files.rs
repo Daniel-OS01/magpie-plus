@@ -1086,7 +1086,7 @@ pub fn embed_pending_files(
 /// pass their own). Memory stays at one file's text and vectors, whatever
 /// the size of the index.
 ///
-/// The queue is walked once, in file id order. A file whose text changes
+/// The queue is walked once, wrapping after a previous failure cutoff. A file whose text changes
 /// while it is being embedded keeps its row (its `ver` moved), and the scan
 /// that changed it starts the next pass. `progress` gets (files taken from
 /// the queue, files in it at the start); `batch_done` runs after every
@@ -1116,18 +1116,34 @@ fn embed_for_model(
     let total = embed_queue_len(conn)?;
     progress(0, total);
     let (mut taken, mut embedded, mut failed) = (0usize, 0usize, 0usize);
-    let mut after = i64::MIN;
+    // Resume beyond a failing prefix, then wrap once to retry earlier rows.
+    const CURSOR: &str = "embed_retry_after";
+    let start = crate::db::meta_get(conn, CURSOR)?.map(|s| s.parse::<i64>()).transpose()?.unwrap_or(i64::MIN);
+    let mut after = start;
+    let mut wrapped = start == i64::MIN;
+    let mut upper = i64::MAX;
     loop {
         let batch: Vec<(i64, i64)> = conn
-            .prepare_cached("SELECT file_id, ver FROM embed_queue WHERE file_id > ?1 ORDER BY file_id LIMIT ?2")?
-            .query_map(params![after, QUEUE_BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .prepare_cached("SELECT file_id, ver FROM embed_queue WHERE file_id > ?1 AND file_id <= ?3 ORDER BY file_id LIMIT ?2")?
+            .query_map(params![after, QUEUE_BATCH as i64, upper], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         // A switch bumps queued versions transactionally. A batch read
         // after the switch must also reject the previous encoder.
         if crate::models::selected_text(conn)?.namespace != model {
             break;
         }
-        let Some(&(last, _)) = batch.last() else { break };
+        let Some(&(last, _)) = batch.last() else {
+            if !wrapped {
+                wrapped = true;
+                after = i64::MIN;
+                upper = start;
+                continue;
+            }
+            if start != i64::MIN {
+                conn.execute("DELETE FROM meta WHERE key = ?1", [CURSOR])?;
+            }
+            break;
+        };
         after = last;
         for (id, ver) in batch {
             if stop() {
@@ -1142,6 +1158,7 @@ fn embed_for_model(
                 Embedded::Failed(e) => {
                     failed += 1;
                     if failed >= FAILURES_IN_A_ROW {
+                        crate::db::meta_set(conn, CURSOR, &id.to_string())?;
                         batch_done();
                         return Err(e);
                     }
@@ -1231,7 +1248,13 @@ fn embed_one_file(
             return Ok(Embedded::Stopped);
         }
         match embed(batch) {
-            Ok(v) if v.len() == batch.len() => vecs.extend(v),
+            Ok(v) if v.len() == batch.len() => {
+                let dim = vecs.first().map_or_else(|| v[0].len(), Vec::len);
+                if dim == 0 || v.iter().any(|row| row.len() != dim || !row.iter().all(|x| x.is_finite())) {
+                    return Ok(Embedded::Failed(anyhow::anyhow!("invalid file embeddings")));
+                }
+                vecs.extend(v);
+            }
             Ok(_) => return Ok(Embedded::Failed(anyhow::anyhow!("incomplete file embeddings"))),
             Err(e) => return Ok(Embedded::Failed(e.context(format!("embedding {path}")))),
         }

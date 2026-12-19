@@ -87,7 +87,7 @@ pub fn stopping(model: Model) -> bool {
         return true;
     }
     if WAITING[model as usize].load(Ordering::SeqCst) > 0 {
-        YIELDED[model as usize].store(true, Ordering::SeqCst);
+        YIELDED.with(|flags| flags[model as usize].set(true));
         return true;
     }
     false
@@ -96,8 +96,10 @@ pub fn stopping(model: Model) -> bool {
 /// Passes blocked on a model's lock right now (see [`want`]).
 static WAITING: [std::sync::atomic::AtomicUsize; 2] =
     [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
-/// Set when a long pass gave the model up for a waiter; its caller resumes.
-static YIELDED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+// Each blocking pass consumes its own yield after releasing the model lock.
+thread_local! {
+    static YIELDED: [std::cell::Cell<bool>; 2] = const { [std::cell::Cell::new(false), std::cell::Cell::new(false)] };
+}
 
 /// Say that this pass is about to wait for `model`. While the guard lives,
 /// the long background passes (the startup catch-up, a stars sync) end at
@@ -126,7 +128,7 @@ pub fn waited_for(model: Model) -> bool {
 /// Did a pass stop early for a waiter since the last call? Clears the flag.
 /// A caller that sees true runs the pass again once the waiter is served.
 pub fn take_yielded(model: Model) -> bool {
-    YIELDED[model as usize].swap(false, Ordering::SeqCst)
+    YIELDED.with(|flags| flags[model as usize].replace(false))
 }
 /// Applied when nothing is stored.
 pub const DEFAULT: usize = 4;
@@ -232,6 +234,7 @@ mod tests {
         }
         assert!(!waited_for(Model::Text), "the guard is gone once the lock is held");
         assert!(!stopping(Model::Text), "the waiter's own pass runs undisturbed");
+        assert!(!std::thread::spawn(|| take_yielded(Model::Text)).join().unwrap());
         assert!(take_yielded(Model::Text), "the background pass learns it gave way");
         assert!(!take_yielded(Model::Text), "and only once");
         // a reload stop is not a yield: the caller must not loop on it

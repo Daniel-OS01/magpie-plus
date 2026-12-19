@@ -475,11 +475,14 @@ fn migrate_steps(conn: &Connection) -> Result<()> {
     // Retry failures from the extension-only decoder once. Successful
     // embeddings and existing OCR content remain valid.
     if meta_get(conn, "image_header_retry")?.is_none() {
-        conn.execute_batch(
-            "UPDATE files SET thumb_revision = 0, ocr_attempt_revision = NULL
-             WHERE id IN (SELECT file_id FROM image_embeddings WHERE dim = 0) AND thumb IS NULL;
-             DELETE FROM image_embeddings WHERE dim = 0;",
-        )?;
+        for ext in crate::files::IMAGE_EXTS {
+            conn.execute(
+                "UPDATE files SET thumb_revision = 0, ocr_attempt_revision = NULL
+                 WHERE thumb IS NULL AND lower(ext) = ?1",
+                [ext],
+            )?;
+        }
+        conn.execute("DELETE FROM image_embeddings WHERE dim = 0", [])?;
         meta_set(conn, "image_header_retry", "1")?;
     }
     Ok(())
@@ -1160,12 +1163,20 @@ mod tests {
             "INSERT INTO folders(id, path) VALUES (1, '/w');
              INSERT INTO files(id, folder_id, path, name, ext, size, mtime, content, thumb_revision)
              VALUES (1, 1, '/w/a.jpg', 'a.jpg', 'jpg', 1, 1, 'בדיקה', 1);
+             INSERT INTO files(id, folder_id, path, name, ext, size, mtime, thumb_revision)
+             VALUES (2, 1, '/w/b.jpg', 'b.jpg', 'jpg', 1, 1, 1);
+             UPDATE files SET ocr_attempt_revision = 'old';
              INSERT INTO image_embeddings VALUES (1, 'failed', 'h', 0, x''), (1, 'ok', 'h', 1, x'0000803f');
              DELETE FROM meta WHERE key = 'image_header_retry';",
         ).unwrap();
         migrate(&conn).unwrap();
         let count = || conn.query_row("SELECT count(*) FROM image_embeddings", [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(count(), 1);
+        let retried: i64 = conn.query_row(
+            "SELECT count(*) FROM files WHERE thumb_revision = 0 AND ocr_attempt_revision IS NULL",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(retried, 2);
         assert_eq!(crate::files::all_image_embeddings(&conn, "ok").unwrap(), [(1, vec![1.0])]);
         assert_eq!(conn.query_row("SELECT thumb_revision FROM files WHERE content = 'בדיקה'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         conn.execute("INSERT INTO image_embeddings VALUES (1, 'failed', 'h', 0, x'')", []).unwrap();
