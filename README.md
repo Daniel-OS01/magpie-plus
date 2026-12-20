@@ -4,7 +4,7 @@
 
 Magpie Plus is a Windows-first fork of [newdee/magpie](https://github.com/newdee/magpie), an open-source desktop search tool and app launcher. Press `Alt+Space` to search the folders you've added, find a repository you starred on GitHub, revisit a bookmark or a page from your browser history, or recover something you copied.
 
-You can search by filename or a phrase from a document. With semantic search enabled, you can also describe a picture, drop one in to find similar images, or look for a particular scene in a video. The index is stored locally and the search models run on your computer.
+You can search by filename or a phrase from a document. With semantic search enabled, you can also describe a picture, drop one in to find similar images, or look for a particular scene in a video. The index is stored locally and the search models run on your computer. Windows users can [compare GPU and CPU indexing](docs/windows-directml.md) with the optional DirectML worker.
 
 <p align="center">
   <a href="https://github.com/newdee/magpie/releases/download/v0.5.3/magpie-demo.mp4">

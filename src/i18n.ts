@@ -353,6 +353,12 @@ const ZH: Record<string, string> = {
   "min": "分钟",
   "Rescan now": "立即重扫",
   "rescanning": "重扫中",
+  "Text indexing device": "文本索引设备",
+  "Image indexing device": "图像索引设备",
+  "DirectML uses the selected GPU when available. Failed batches retry on CPU.": "DirectML 优先使用所选 GPU，失败时自动改用 CPU 重试。",
+  "Unavailable · CPU": "不可用 · CPU",
+  "~{n} min left": "约剩 {n} 分钟",
+  "{n} files/min": "{n} 个文件/分钟",
   "Indexing threads": "索引线程数",
   "CPU threads each model (text, image, OCR) may use while indexing. Fewer keeps the machine responsive; all cores finishes a first index sooner. Applies right away.":
     "索引时每个模型（文本、图片、OCR）最多占用的 CPU 线程数。少一点前台更流畅，全部核心则首次索引更快。改完立即生效。",

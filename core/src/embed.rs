@@ -36,6 +36,7 @@ const PASSAGE_BATCH: usize = 4;
 
 pub struct Embedder {
     model: TextEmbedding,
+    pub accelerator: crate::accelerator::Accelerator,
     namespace: &'static str,
 }
 
@@ -95,7 +96,7 @@ impl Embedder {
                 .with_execution_providers(vec![crate::threads::cpu_provider()])
                 .with_auto_device(crate::threads::DEVICE_POLICY),
         )?;
-        Ok(Self { model, namespace: TEXT_EMBED_MODEL_ID })
+        Ok(Self { model, accelerator: Default::default(), namespace: TEXT_EMBED_MODEL_ID })
     }
 
     /// hf-hub first; when its download protocol fails (the ETag/metadata
@@ -194,11 +195,23 @@ impl Embedder {
                 .with_execution_providers(vec![crate::threads::cpu_provider()])
                 .with_auto_device(crate::threads::DEVICE_POLICY),
         )?;
-        Ok(Self { model, namespace })
+        Ok(Self { model, accelerator: Default::default(), namespace })
     }
 
     pub fn embed_passages(&mut self, docs: &[String]) -> Result<Vec<Vec<f32>>> {
         let prefixed: Vec<String> = docs.iter().map(|d| format!("passage: {d}")).collect();
+        if self.accelerator.available() {
+            let mut output = Vec::with_capacity(docs.len());
+            for batch in prefixed.chunks(PASSAGE_BATCH) {
+                let Some(vectors) = self.accelerator.run(serde_json::to_vec(batch)?, batch.len()) else {
+                    break;
+                };
+                output.extend(vectors);
+            }
+            if output.len() == docs.len() {
+                return Ok(output);
+            }
+        }
         let mut vecs = self.model.embed(&prefixed, Some(PASSAGE_BATCH))?;
         for v in &mut vecs {
             normalize(v);

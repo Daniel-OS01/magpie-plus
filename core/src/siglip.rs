@@ -32,6 +32,7 @@ const POOLED_KEYS: &[&str] = &["pooler_output", "text_embeds", "image_embeds"];
 pub struct Siglip {
     text: Session,
     vision: Session,
+    pub accelerator: crate::accelerator::Accelerator,
     tokenizer: Tokenizer,
     pad_id: i64,
     img_size: u32,
@@ -231,6 +232,7 @@ impl Siglip {
         Ok(Self {
             text,
             vision,
+            accelerator: Default::default(),
             tokenizer,
             pad_id,
             img_size,
@@ -305,6 +307,12 @@ impl Siglip {
             for c in 0..3 {
                 pixels[[0, c, y as usize, x as usize]] =
                     (p.0[c] as f32 / 255.0 - self.mean[c]) / self.std[c];
+            }
+        }
+        if self.accelerator.available() {
+            let bytes = pixels.iter().flat_map(|x| x.to_le_bytes()).collect();
+            if let Some(mut rows) = self.accelerator.run(bytes, 1) {
+                return Ok(rows.remove(0));
             }
         }
         let input_name = self.vision.inputs()[0].name().to_string();

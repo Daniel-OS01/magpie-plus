@@ -493,7 +493,15 @@ pub(crate) fn spawn_model_init(app: AppHandle) {
                         &mut progress, &cancelled,
                     )?;
                 }
-                Embedder::load(&model_dir, spec, threads, download, &mut progress, &cancelled)
+                let mut model = Embedder::load(&model_dir, spec, threads, download, &mut progress, &cancelled)?;
+                if download && spec.key == "e5-base-int8" {
+                    let conn = db::open(&db_path)?;
+                    let device = db::meta_get(&conn, "text_device")?.unwrap_or_default();
+                    model.accelerator = magpie_core::accelerator::Accelerator::new(
+                        "text", &device, &spec.snapshot(&model_dir).join(spec.weights.path), threads,
+                    );
+                }
+                Ok::<_, anyhow::Error>(model)
             }
         })
         .await;
@@ -992,7 +1000,15 @@ pub(crate) fn spawn_siglip_init(app: AppHandle) {
                         &mut progress, &cancelled,
                     )?;
                 }
-                Siglip::load(&model_dir, spec, threads, download, &mut progress, &cancelled)
+                let mut model = Siglip::load(&model_dir, spec, threads, download, &mut progress, &cancelled)?;
+                if download && spec.key == "siglip2-base-224-int8" {
+                    let conn = db::open(&db_path)?;
+                    let device = db::meta_get(&conn, "image_device")?.unwrap_or_default();
+                    model.accelerator = magpie_core::accelerator::Accelerator::new(
+                        "image", &device, &spec.snapshot(&model_dir).join(spec.vision.path), threads,
+                    );
+                }
+                Ok::<_, anyhow::Error>(model)
             }
         })
         .await;
@@ -1040,14 +1056,19 @@ pub(crate) fn spawn_siglip_init(app: AppHandle) {
                     // rounds that give the model to a waiting index pass
                     run_yielding(magpie_core::threads::Model::Image, || {
                         match lock_model(&siglip, magpie_core::threads::Model::Image).as_mut() {
-                            Some(s) => files::embed_pending_images(&conn, s, |done, total| {
-                                if total > 0 {
-                                    let _ = app2.emit(
-                                        "local-progress",
-                                        json!({ "operation": "image-catchup", "stage": "embed-images", "done": done, "total": total }),
-                                    );
-                                }
-                            }),
+                            Some(s) => {
+                                let processor = s.accelerator.monitor();
+                                let start = std::time::Instant::now();
+                                files::embed_pending_images(&conn, s, |done, total| {
+                                    if total > 0 {
+                                        let _ = app2.emit("local-progress", json!({
+                                            "operation": "image-catchup", "stage": "embed-images",
+                                            "done": done, "total": total, "processor": processor(),
+                                            "seconds": start.elapsed().as_secs_f64()
+                                        }));
+                                    }
+                                })
+                            }
                             None => Ok(0),
                         }
                     })

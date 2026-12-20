@@ -275,6 +275,8 @@ pub(crate) async fn get_status(state: State<'_, AppState>) -> Result<serde_json:
         "skip_worktrees": db::meta_get(&conn, "skip_worktrees").ok().flatten().map(|v| v != "0").unwrap_or(true),
         "index_threads": magpie_core::threads::displayed(magpie_core::threads::setting(&conn), magpie_core::threads::cores()),
         "cpu_cores": magpie_core::threads::cores(),
+        "text_device": db::meta_get(&conn, "text_device").map_err(err_str)?.unwrap_or_default(),
+        "image_device": db::meta_get(&conn, "image_device").map_err(err_str)?.unwrap_or_default(),
         "mcp_enabled": mcp_enabled,
         "mcp_status": mcp_status,
         "mcp_url": mcp_url,

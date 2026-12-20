@@ -772,27 +772,34 @@ fn embed_files_round(app: &AppHandle) -> Result<(serde_json::Value, bool)> {
     let (db_path, store) = (state.db_path.clone(), state.store.clone());
     let conn = db::open(&db_path)?;
     let shown = std::cell::Cell::new(false);
-    let show = |stage: &str, done: usize, total: usize| {
+    let show = |stage: &str, done: usize, total: usize, processor: String, seconds: f64| {
         if total > 0 {
             shown.set(true);
-            let _ = app.emit("local-progress", json!({ "operation": "files", "stage": stage, "done": done, "total": total }));
+            let _ = app.emit("local-progress", json!({
+                "operation": "files", "stage": stage, "done": done, "total": total,
+                "processor": processor, "seconds": seconds
+            }));
         }
     };
     let result = (|| -> Result<_> {
         let embedded = run_yielding(Model::Text, || {
             let mut guard = lock_model(&state.embedder, Model::Text);
             let Some(e) = guard.as_mut() else { return Ok(0) }; // the model's catch-up calls again
+            let processor = e.accelerator.monitor();
+            let start = std::time::Instant::now();
             files::embed_pending_files(
                 &conn,
                 e,
-                |done, total| show("embed", done, total),
+                |done, total| show("embed", done, total, processor(), start.elapsed().as_secs_f64()),
                 || refresh_store(&db_path, &store, false),
             )
         })?;
         let images = run_yielding(Model::Image, || {
             let mut guard = lock_model(&state.siglip, Model::Image);
             let Some(s) = guard.as_mut() else { return Ok(0) }; // its catch-up runs after its init
-            files::embed_pending_images(&conn, s, |done, total| show("embed-images", done, total))
+            let processor = s.accelerator.monitor();
+            let start = std::time::Instant::now();
+            files::embed_pending_images(&conn, s, |done, total| show("embed-images", done, total, processor(), start.elapsed().as_secs_f64()))
         })?;
         Ok((embedded, images))
     })();
