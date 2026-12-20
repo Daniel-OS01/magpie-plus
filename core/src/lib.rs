@@ -1,5 +1,6 @@
 pub use rusqlite;
 
+pub mod accelerator;
 pub mod apps;
 pub mod badge;
 pub mod bookmarks;

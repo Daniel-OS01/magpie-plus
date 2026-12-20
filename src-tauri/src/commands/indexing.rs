@@ -135,6 +135,43 @@ pub(crate) async fn set_index_threads(
     Ok(())
 }
 
+/// Adapter names are machine-local. Never import them from a settings file.
+#[tauri::command]
+pub(crate) async fn index_devices() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(magpie_core::accelerator::devices)
+        .await.map_err(err_str)?.map_err(err_str)
+}
+
+#[tauri::command]
+pub(crate) async fn set_index_device(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+    device: String,
+) -> Result<(), String> {
+    let key = match kind.as_str() {
+        "text" => "text_device",
+        "image" => "image_device",
+        _ => return Err("Unknown indexing model".into()),
+    };
+    if !device.is_empty() && (is_hebrew_local(&app) || !index_devices().await?.contains(&device)) {
+        return Err("Indexing device unavailable".into());
+    }
+    {
+        let conn = state.db.lock().await;
+        db::meta_set(&conn, key, &device).map_err(err_str)?;
+    }
+    use magpie_core::threads::{self as th, Model};
+    if kind == "text" {
+        reload_loaded(&state.model_initing, &state.model_reinit, &state.model_status,
+            || th::stop(Model::Text), || spawn_model_init(app.clone()));
+    } else {
+        reload_loaded(&state.siglip_initing, &state.siglip_reinit, &state.siglip_status,
+            || th::stop(Model::Image), || spawn_siglip_init(app.clone()));
+    }
+    Ok(())
+}
+
 /// Reload whichever models are loaded so the stored thread cap applies now.
 /// The text and image passes hold their model for a whole run, so a reload
 /// on its way also tells those passes to end at their next item: the new

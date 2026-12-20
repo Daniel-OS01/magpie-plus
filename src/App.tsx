@@ -518,6 +518,8 @@ interface Status {
   video_decode_threads: number;
   video_hwaccel: boolean;
   index_threads: number;
+  text_device?: string;
+  image_device?: string;
   cpu_cores: number;
   mcp_enabled: boolean;
   mcp_status: string;
@@ -640,6 +642,8 @@ interface StarsProgress {
 }
 
 interface LocalProgress {
+  seconds?: number;
+  processor?: string;
   operation: "scan" | "files" | "image-catchup" | "videos";
   stage: "scan" | "embed" | "embed-images" | "videos";
   done: number;
@@ -1118,9 +1122,15 @@ function localProgressLabel(p: LocalProgress): string | null {
   if (p.stage === "scan") return tf("scanning files… {n}", { n: p.done });
   if ((p.total ?? 0) === 0) return null;
   if (p.stage === "videos") return tf("indexing videos {a}/{b}", { a: p.done, b: p.total ?? 0 });
-  return p.stage === "embed-images"
+  const label = p.stage === "embed-images"
     ? tf("indexing images {a}/{b}", { a: p.done, b: p.total ?? 0 })
     : tf("indexing files {a}/{b}", { a: p.done, b: p.total ?? 0 });
+  if (!p.processor || !p.done || !p.seconds) return label;
+  const rate = p.done / p.seconds;
+  const remaining = Math.max(0, (p.total ?? p.done) - p.done);
+  const minutes = Math.ceil(remaining / rate / 60);
+  const eta = minutes && p.done >= 4 ? " · " + tf("~{n} min left", { n: minutes }) : "";
+  return [label, p.processor, tf("{n} files/min", { n: Math.round(rate * 60) })].join(" · ") + eta;
 }
 
 export default function App() {
@@ -1641,6 +1651,16 @@ export default function App() {
       /* backend not ready yet */
     }
   }, []);
+
+  const [indexDevices, setIndexDevices] = useState<string[]>([]);
+  useEffect(() => {
+    if (!showSettings || import.meta.env.VITE_DEMO) return;
+    let alive = true;
+    invoke<string[]>("index_devices")
+      .then((devices) => { if (alive) setIndexDevices(devices); })
+      .catch(() => { if (alive) setIndexDevices([]); });
+    return () => { alive = false; };
+  }, [showSettings]);
 
   const refreshFolders = useCallback(async () => {
     try {
@@ -6158,6 +6178,39 @@ export default function App() {
                       ))}
                     </div>
                   </div>
+
+                  {(["text", "image"] as const).map((kind) => {
+                    const selected = status?.[kind === "text" ? "text_device" : "image_device"] ?? "";
+                    const model = kind === "text" ? status?.models?.text_selected : status?.models?.image_selected;
+                    const supported = model === (kind === "text" ? "e5-base-int8" : "siglip2-base-224-int8");
+                    if ((!supported || !indexDevices.length) && !selected) return null;
+                    const devices = supported ? indexDevices : [];
+                    return (
+                      <div className="set-row" key={kind}>
+                        <label className="set-label" htmlFor={"device-" + kind}>
+                          <span className="set-name">{kind === "text" ? t("Text indexing device") : t("Image indexing device")}</span>
+                          <span className="set-desc">{t("DirectML uses the selected GPU when available. Failed batches retry on CPU.")}</span>
+                        </label>
+                        <select
+                          id={"device-" + kind}
+                          className="set-select"
+                          value={selected}
+                          onChange={async (e) => {
+                            try {
+                              await invoke("set_index_device", { kind, device: e.target.value });
+                              await refreshStatus();
+                            } catch (error) {
+                              setLastError(String(error));
+                            }
+                          }}
+                        >
+                          <option value="">CPU</option>
+                          {selected && !devices.includes(selected) && <option value={selected} disabled>{t("Unavailable · CPU")}</option>}
+                          {devices.map((device) => <option key={device} value={device}>{device}</option>)}
+                        </select>
+                      </div>
+                    );
+                  })}
 
                   <div className="set-row">
                     <div className="set-label">

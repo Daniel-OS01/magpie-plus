@@ -144,6 +144,8 @@ pub(crate) fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + S
         hotkeys::set_selection_hotkey,
         indexing::set_skip_worktrees,
         indexing::set_index_threads,
+        indexing::index_devices,
+        indexing::set_index_device,
         mcp_host::set_mcp,
         mcp_host::rotate_mcp_token,
         local::set_watch,
