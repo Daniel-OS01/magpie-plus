@@ -59,6 +59,163 @@ pub(crate) async fn export_settings(
     Ok(())
 }
 
+/// What an imported setting needs beyond being stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Effect {
+    /// Read where it is used, so the next use has it.
+    Live,
+    /// The app scan and tray refresh, which every import runs.
+    AppScan,
+    Clipboard,
+    /// Done with the write itself (see `store_imported`).
+    ClipPrune,
+    HfEndpoint,
+    Ocr,
+    OcrPdf,
+    Rescan,
+    Semantic,
+    TextModel,
+    ImageModel,
+    Threads,
+    Video,
+    Watch,
+}
+
+/// Every exportable key and its effect; None for a key nobody decided on.
+fn import_effect(key: &str) -> Option<Effect> {
+    use magpie_core::{edit, models, pins, scripts, semantic, workspace};
+    Some(match key {
+        "app_aliases" | "ui_lang" => Effect::AppScan,
+        "clipboard_enabled" => Effect::Clipboard,
+        "clip_retention_days" | "clip_max_entries" => Effect::ClipPrune,
+        "hf_endpoint" => Effect::HfEndpoint,
+        "ocr_enabled" | "ocr_model" => Effect::Ocr,
+        "ocr_pdf" => Effect::OcrPdf,
+        "max_file_mb" | "skip_worktrees" => Effect::Rescan,
+        "index_threads" => Effect::Threads,
+        "video_indexing" => Effect::Video,
+        "watch_enabled" => Effect::Watch,
+        semantic::META_KEY | semantic::IMAGE_META_KEY => Effect::Semantic,
+        models::TEXT_MODEL_META => Effect::TextModel,
+        models::IMAGE_MODEL_META => Effect::ImageModel,
+        "video_decode_threads" | "video_hwaccel" | "rescan_minutes" | "term_notify" => Effect::Live,
+        edit::META_KEY | workspace::META_KEY | scripts::META_KEY | pins::META_KEY => Effect::Live,
+        _ => return None,
+    })
+}
+
+/// The exportable settings in a snapshot, each checked as its setter would
+/// and in the form it is stored. One bad value refuses them all.
+fn checked_meta(meta: &serde_json::Map<String, serde_json::Value>) -> Result<Vec<(&'static str, String)>, String> {
+    use magpie_core::{edit, models, ocr, pins, semantic, workspace};
+    fn reads_as<T: serde::de::DeserializeOwned>(text: Option<&str>) -> bool {
+        text.is_some_and(|v| serde_json::from_str::<T>(v).is_ok())
+    }
+    let mut values = Vec::new();
+    for &key in EXPORTABLE_META {
+        let Some(value) = meta.get(key) else { continue };
+        let text = value.as_str();
+        let valid = match key {
+            semantic::META_KEY | semantic::IMAGE_META_KEY | "ocr_enabled" | "ocr_pdf" | "clipboard_enabled"
+            | "skip_worktrees" | "term_notify" | "video_hwaccel" | "video_indexing" | "watch_enabled" => {
+                matches!(text, Some("0" | "1"))
+            }
+            "clip_max_entries" | "clip_retention_days" | "video_decode_threads" => {
+                text.is_some_and(|v| v.parse::<u32>().is_ok())
+            }
+            "max_file_mb" | "rescan_minutes" => text.is_some_and(|v| v.parse::<u64>().is_ok()),
+            "index_threads" => text.is_some_and(|v| v.parse::<usize>().is_ok()),
+            "ocr_model" if !text.is_some_and(ocr::is_known_model) => {
+                return Err("unknown OCR model in settings".into());
+            }
+            models::TEXT_MODEL_META if text.and_then(models::text_model).is_none() => {
+                return Err("unknown text model in settings".into());
+            }
+            models::IMAGE_MODEL_META if text.and_then(models::image_model).is_none() => {
+                return Err("unknown image model in settings".into());
+            }
+            "ui_lang" => matches!(text, Some("en" | "zh")),
+            // a damaged one reads as none: it would wipe the user's own
+            workspace::META_KEY => reads_as::<Vec<workspace::Workspace>>(text),
+            pins::META_KEY => reads_as::<Vec<String>>(text),
+            edit::META_KEY => reads_as::<Vec<edit::EditRule>>(text),
+            _ => text.is_some(),
+        };
+        if !valid {
+            return Err(format!("invalid setting {key}"));
+        }
+        let Some(text) = text else { continue };
+        // empty is the default endpoint, as it is at startup
+        let text = if key == "hf_endpoint" && !text.is_empty() {
+            checked_hf_endpoint(text).map_err(|e| format!("invalid setting {key}: {e}"))?
+        } else {
+            text.to_string()
+        };
+        values.push((key, text));
+    }
+    Ok(values)
+}
+
+/// The two halves of a settings file, meta and frontend. A missing one is
+/// empty; one of another shape refuses the file before anything is written.
+fn snapshot_halves(
+    doc: &serde_json::Value,
+) -> Result<(serde_json::Map<String, serde_json::Value>, serde_json::Value), String> {
+    if doc.get("magpie_settings").and_then(|v| v.as_i64()) != Some(1) {
+        return Err("not a magpie settings file".into());
+    }
+    let half = |key: &str| match doc.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(serde_json::Map::new()),
+        Some(serde_json::Value::Object(m)) => Ok(m.clone()),
+        Some(_) => Err(format!("damaged settings file: {key}")),
+    };
+    Ok((half("meta")?, half("frontend")?.into()))
+}
+
+/// Write what differs from the stored settings, all of it or nothing, and
+/// return the keys that changed. A new size cap is refused while a scan runs,
+/// as its setter refuses it: that scan would index files under the old cap
+/// and mark them as read.
+fn store_imported(
+    conn: &magpie_core::rusqlite::Connection,
+    values: &[(&'static str, String)],
+    indexing: bool,
+) -> Result<Vec<&'static str>, String> {
+    use magpie_core::semantic::{IMAGE_META_KEY, META_KEY};
+    let mut imported = Vec::new();
+    let tx = db::write_tx(conn).map_err(err_str)?;
+    for (key, v) in values {
+        if db::meta_get(&tx, key).map_err(err_str)?.as_deref() == Some(v) {
+            continue;
+        }
+        db::meta_set(&tx, key, v).map_err(err_str)?;
+        imported.push(*key);
+        match *key {
+            "max_file_mb" if indexing => {
+                return Err("indexing is running; try again when it finishes".into());
+            }
+            "max_file_mb" => files::reread_all(&tx).map_err(err_str)?,
+            "clip_retention_days" => {
+                clips::prune_clips(&tx, v.parse().map_err(err_str)?, unix_now()).map_err(err_str)?;
+            }
+            "clip_max_entries" => {
+                clips::prune_clips_to_count(&tx, v.parse().map_err(err_str)?).map_err(err_str)?;
+            }
+            _ => {}
+        }
+    }
+    // Version 1 snapshots from before separate switches applied
+    // the shared preference to both models.
+    if let Some((_, v)) = values.iter().find(|(key, _)| *key == META_KEY) {
+        if !values.iter().any(|(key, _)| *key == IMAGE_META_KEY) {
+            db::meta_set(&tx, IMAGE_META_KEY, v).map_err(err_str)?;
+            imported.push(IMAGE_META_KEY);
+        }
+    }
+    tx.commit().map_err(err_str)?;
+    Ok(imported)
+}
+
 /// Read a snapshot back: apply the meta half here, hand the frontend half
 /// back for localStorage. Unknown keys are ignored; the token can't sneak in.
 #[tauri::command]
@@ -69,62 +226,24 @@ pub(crate) async fn import_settings(
 ) -> Result<serde_json::Value, String> {
     let raw = std::fs::read_to_string(&path).map_err(err_str)?;
     let doc: serde_json::Value = serde_json::from_str(&raw).map_err(err_str)?;
-    if doc.get("magpie_settings").and_then(|v| v.as_i64()) != Some(1) {
-        return Err("not a magpie settings file".into());
-    }
-    let mut imported: Vec<&str> = Vec::new();
-    {
+    let (meta, frontend) = snapshot_halves(&doc)?;
+    let values = checked_meta(&meta)?;
+    let imported = {
         let conn = state.db.lock().await;
-        if let Some(meta) = doc.get("meta").and_then(|m| m.as_object()) {
-            use magpie_core::semantic::{IMAGE_META_KEY, META_KEY};
-            for key in [META_KEY, IMAGE_META_KEY, "ocr_enabled", "ocr_pdf"] {
-                if let Some(value) = meta.get(key) {
-                    if !matches!(value.as_str(), Some("0" | "1")) {
-                        return Err(format!("invalid setting {key}"));
-                    }
-                }
-            }
-            if let Some(value) = meta.get("ocr_model") {
-                if !value.as_str().is_some_and(magpie_core::ocr::is_known_model) {
-                    return Err("unknown OCR model in settings".into());
-                }
-            }
-            use magpie_core::models::{IMAGE_MODEL_META, TEXT_MODEL_META};
-            if let Some(value) = meta.get(TEXT_MODEL_META) {
-                if value.as_str().and_then(magpie_core::models::text_model).is_none() {
-                    return Err("unknown text model in settings".into());
-                }
-            }
-            if let Some(value) = meta.get(IMAGE_MODEL_META) {
-                if value.as_str().and_then(magpie_core::models::image_model).is_none() {
-                    return Err("unknown image model in settings".into());
-                }
-            }
-            let mut ocr = state.ocr.lock().unwrap();
-            let tx = db::write_tx(&conn).map_err(err_str)?;
-            for key in EXPORTABLE_META {
-                if let Some(v) = meta.get(*key).and_then(|v| v.as_str()) {
-                    if db::meta_get(&tx, key).map_err(err_str)?.as_deref() != Some(v) {
-                        db::meta_set(&tx, key, v).map_err(err_str)?;
-                        imported.push(key);
-                    }
-                }
-            }
-            // Version 1 snapshots from before separate switches applied
-            // the shared preference to both models.
-            if let Some(v) = meta.get(META_KEY).and_then(|v| v.as_str()) {
-                if !meta.contains_key(IMAGE_META_KEY) {
-                    db::meta_set(&tx, IMAGE_META_KEY, v).map_err(err_str)?;
-                    imported.push(IMAGE_META_KEY);
-                }
-            }
-            tx.commit().map_err(err_str)?;
-            if imported.iter().any(|key| matches!(*key, "ocr_model" | "ocr_enabled")) {
-                state.ocr_generation.fetch_add(1, Ordering::SeqCst);
-                *ocr = None;
-                *state.ocr_status.lock().unwrap() = String::new();
-            }
+        let mut ocr = state.ocr.lock().unwrap();
+        let imported = store_imported(&conn, &values, state.local_indexing.load(Ordering::SeqCst))?;
+        if imported.iter().any(|key| import_effect(key) == Some(Effect::Ocr)) {
+            state.ocr_generation.fetch_add(1, Ordering::SeqCst);
+            *ocr = None;
+            *state.ocr_status.lock().unwrap() = String::new();
         }
+        imported
+    };
+    let wants = |effect: Effect| imported.iter().any(|key| import_effect(key) == Some(effect));
+    let value = |key: &str| values.iter().find(|(k, _)| *k == key).map_or("", |(_, v)| v.as_str());
+    // before anything below can start a model download
+    if wants(Effect::HfEndpoint) {
+        apply_hf_endpoint(&app, value("hf_endpoint"));
     }
     // side effects that read meta live: aliases re-attach, tray language,
     // OCR spin-up if the imported settings enable it
@@ -133,38 +252,46 @@ pub(crate) async fn import_settings(
         if let Ok(Some(lang)) = db::meta_get(&conn, "ui_lang") {
             let _ = refresh_tray_menu(&app, &lang);
         }
-        if imported.iter().any(|key| matches!(*key, "ocr_model" | "ocr_enabled"))
+        if wants(Effect::Ocr)
             && db::meta_get(&conn, "ocr_enabled").ok().flatten().as_deref() == Some("1")
         {
             spawn_ocr_init(app.clone());
-        } else if imported.contains(&"ocr_pdf") {
+        } else if wants(Effect::OcrPdf) {
             spawn_ocr_index(app.clone());
         }
     }
     // an imported thread cap applies to the loaded models now, as the
-    // settings row does; an imported worktree rule needs a rescan
-    if imported.contains(&"index_threads") {
+    // settings row does; an imported worktree rule or size cap needs a rescan
+    if wants(Effect::Threads) {
         apply_index_threads(&app, state.inner());
     }
-    if imported.contains(&"skip_worktrees") {
+    if wants(Effect::Rescan) {
         spawn_local_index(app.clone());
     }
-    if imported.contains(&magpie_core::models::TEXT_MODEL_META) {
+    if wants(Effect::Clipboard) {
+        apply_clipboard_enabled(&app, value("clipboard_enabled") == "1");
+    }
+    if wants(Effect::Video) {
+        apply_video_indexing(&app, value("video_indexing") == "1");
+    }
+    // not waited for: a folder on a share that does not answer takes a while
+    if wants(Effect::Watch) {
+        tauri::async_runtime::spawn(apply_watch(app.clone(), value("watch_enabled") == "1"));
+    }
+    if wants(Effect::TextModel) {
         let app2 = app.clone();
         tauri::async_runtime::spawn_blocking(move || switch_text_model(&app2));
     }
-    if imported.contains(&magpie_core::models::IMAGE_MODEL_META) {
+    if wants(Effect::ImageModel) {
         let app2 = app.clone();
         tauri::async_runtime::spawn_blocking(move || switch_image_model(&app2));
     }
     // semantic search on or off takes effect as the settings switch does
-    if imported.contains(&magpie_core::semantic::META_KEY)
-        || imported.contains(&magpie_core::semantic::IMAGE_META_KEY)
-    {
+    if wants(Effect::Semantic) {
         let app2 = app.clone();
         tauri::async_runtime::spawn_blocking(move || apply_semantic(&app2));
     }
-    Ok(doc.get("frontend").cloned().unwrap_or(json!({})))
+    Ok(frontend)
 }
 
 /// The user opened a hit — feed the frecency stats (stable identity per
@@ -472,5 +599,139 @@ mod tests {
         for key in super::EXPORTABLE_META {
             assert!(!key.contains("token"), "{key} must stay on this machine");
         }
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    fn checked(meta: serde_json::Value) -> Result<Vec<(&'static str, String)>, String> {
+        checked_meta(meta.as_object().unwrap())
+    }
+
+    #[test]
+    fn every_exportable_setting_has_a_decided_effect() {
+        for key in EXPORTABLE_META {
+            assert!(import_effect(key).is_some(), "{key}: what does importing it need?");
+        }
+        for (key, effect) in [
+            ("clipboard_enabled", Effect::Clipboard),
+            ("watch_enabled", Effect::Watch),
+            ("max_file_mb", Effect::Rescan),
+            ("video_indexing", Effect::Video),
+            ("hf_endpoint", Effect::HfEndpoint),
+            ("clip_retention_days", Effect::ClipPrune),
+            ("clip_max_entries", Effect::ClipPrune),
+        ] {
+            assert_eq!(import_effect(key), Some(effect), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_value_its_setter_would_refuse_refuses_the_import() {
+        for (key, bad) in [
+            ("hf_endpoint", json!("http://mirror.example")),
+            ("hf_endpoint", json!("https://")),
+            ("hf_endpoint", json!(1)),
+            ("max_file_mb", json!("lots")),
+            ("max_file_mb", json!("")),
+            ("max_file_mb", json!(5)),
+            ("clip_retention_days", json!("-1")),
+            ("clip_max_entries", json!("4294967296")),
+            ("video_decode_threads", json!("1.5")),
+            ("rescan_minutes", json!("soon")),
+            ("index_threads", json!("all")),
+            ("clipboard_enabled", json!("true")),
+            ("watch_enabled", json!("")),
+            ("video_indexing", json!(true)),
+            ("video_hwaccel", json!("2")),
+            ("skip_worktrees", json!("yes")),
+            ("term_notify", json!("on")),
+            ("ui_lang", json!("fr")),
+            ("workspaces", json!("not json")),
+            ("workspaces", json!([])),
+            ("pinned_folders", json!("{}")),
+            ("edit_with", json!("[1]")),
+            ("scripts_dir", json!(5)),
+            ("app_aliases", json!(5)),
+        ] {
+            let err = checked(json!({ "clip_max_entries": "1", key: bad })).unwrap_err();
+            assert!(err.contains(key), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn what_the_app_exports_still_imports() {
+        let values = checked(json!({
+            "app_aliases": "", "hf_endpoint": "", "ui_lang": "en", "clipboard_enabled": "1",
+            "clip_retention_days": "0", "clip_max_entries": "500", "max_file_mb": "0",
+            "index_threads": "0", "rescan_minutes": "0", "watch_enabled": "0", "unknown": "x",
+        }))
+        .unwrap();
+        assert_eq!(values.len(), 10);
+        assert!(values.contains(&("app_aliases", String::new())));
+        assert!(values.contains(&("hf_endpoint", String::new())));
+        let mirror = checked(json!({ "hf_endpoint": " https://hf-mirror.com/ " })).unwrap();
+        assert_eq!(mirror, [("hf_endpoint", "https://hf-mirror.com".to_string())]);
+    }
+
+    #[test]
+    fn stored_lists_import_as_their_setters_wrote_them() {
+        use magpie_core::{edit, pins, workspace};
+        let conn = db::open_in_memory().unwrap();
+        let item = workspace::Item { kind: "url".into(), target: "https://a.example".into(), title: "A".into() };
+        workspace::add(&conn, "work", item, 1).unwrap();
+        pins::set(&conn, &[std::env::temp_dir().to_string_lossy().into_owned()]).unwrap();
+        let read = |key: &str| db::meta_get(&conn, key).unwrap().unwrap();
+        let rules = serde_json::to_string(&edit::default_rules()).unwrap();
+        let values = checked(json!({
+            "workspaces": read(workspace::META_KEY), "pinned_folders": read(pins::META_KEY),
+            "edit_with": rules, "scripts_dir": "/not/on/this/computer",
+        }));
+        assert_eq!(values.unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_damaged_file_is_refused_whole() {
+        let halves = |doc: serde_json::Value| snapshot_halves(&doc);
+        assert!(halves(json!({ "meta": {} })).is_err(), "not ours");
+        assert!(halves(json!({ "magpie_settings": 1, "meta": [] })).is_err());
+        assert!(halves(json!({ "magpie_settings": 1, "meta": {}, "frontend": "x" })).is_err());
+        let (meta, frontend) = halves(json!({ "magpie_settings": 1, "frontend": null })).unwrap();
+        assert!(meta.is_empty());
+        assert_eq!(frontend, json!({}), "the page reads keys from it");
+    }
+
+    #[test]
+    fn a_new_size_cap_rereads_files_and_waits_for_a_running_scan() {
+        let conn = db::open_in_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders(id, path) VALUES (1, '/f');
+             INSERT INTO files(folder_id, path, name, ext, size, mtime) VALUES (1, '/f/a', 'a', 'txt', 1, 7);",
+        )
+        .unwrap();
+        let mtime = || conn.query_row("SELECT mtime FROM files", [], |r| r.get::<_, i64>(0)).unwrap();
+        let values = checked(json!({ "app_aliases": "x", "max_file_mb": "9" })).unwrap();
+        assert!(store_imported(&conn, &values, true).unwrap_err().contains("indexing is running"));
+        assert_eq!(db::meta_get(&conn, "app_aliases").unwrap(), None, "nothing written");
+        assert_eq!(mtime(), 7);
+        assert_eq!(store_imported(&conn, &values, false).unwrap(), ["app_aliases", "max_file_mb"]);
+        assert_eq!(mtime(), -1);
+        // the cap is the same now, so a running scan is no obstacle
+        assert!(store_imported(&conn, &values, true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn imported_clip_limits_prune_now() {
+        let conn = db::open_in_memory().unwrap();
+        let now = unix_now();
+        for (text, age) in [("one", 0), ("two", 10), ("old", 9 * 86_400)] {
+            clips::record_clip(&conn, text, now - age, 0).unwrap();
+        }
+        store_imported(&conn, &checked(json!({ "clip_retention_days": "7" })).unwrap(), false).unwrap();
+        assert_eq!(clips::clip_count(&conn).unwrap(), 2);
+        store_imported(&conn, &checked(json!({ "clip_max_entries": "1" })).unwrap(), false).unwrap();
+        assert_eq!(clips::clip_count(&conn).unwrap(), 1);
     }
 }

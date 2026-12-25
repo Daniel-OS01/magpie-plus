@@ -440,12 +440,34 @@ fn migrate_steps(conn: &Connection) -> Result<()> {
     ensure_column(conn, "files", "ocr_attempt_revision", "TEXT")?;
     ensure_column(conn, "video_shots", "ocr_revision", "TEXT")?;
     ensure_column(conn, "video_shots", "ocr_attempt_revision", "TEXT")?;
+    // Without these, counting or wiping one folder reads every file, the clip
+    // list sorts the whole history on every open, and a video text search
+    // reads past each shot's thumbnail and vector to reach its text.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id);
+         CREATE INDEX IF NOT EXISTS idx_clips_recent ON clips(pinned DESC, last_copied DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS idx_video_shots_text
+         ON video_shots(file_id, start_ms, ocr_text) WHERE ocr_text > '';",
+    )?;
     // zips indexed before their entry lists were: once, mark them changed so
     // the next walk reads them again (the walk re-reads a file whose mtime
     // differs from the index's)
     if meta_get(conn, "zip_listing")?.as_deref() != Some("1") {
         conn.execute("UPDATE files SET mtime = -1 WHERE lower(ext) = 'zip' AND content IS NULL", [])?;
         meta_set(conn, "zip_listing", "1")?;
+    }
+    // the same once for documents indexed before line breaks and tabs parted
+    // their words, and for text files that had no text: UTF-16 was not read
+    if meta_get(conn, "document_text")?.as_deref() != Some("1") {
+        let exts = crate::files::TEXT_EXTS.iter().map(|e| format!("'{e}'")).collect::<Vec<_>>().join(",");
+        conn.execute(
+            &format!(
+                "UPDATE files SET mtime = -1 WHERE lower(ext) IN ('docx', 'pptx')
+                 OR (content IS NULL AND lower(ext) IN ({exts}))"
+            ),
+            [],
+        )?;
+        meta_set(conn, "document_text", "1")?;
     }
     conn.execute_batch(
         r#"
@@ -724,8 +746,7 @@ fn repair_unc_folders(conn: &Connection) -> Result<()> {
         &format!("UPDATE OR IGNORE folders SET path = '\\\\' || substr(path, 5) WHERE {BROKEN}"),
         [],
     )?;
-    // every open runs this: the delete below walks every file row (no index
-    // on folder_id), 0.6 s at 93,000 files, so only when there is one to go
+    // every open runs this, so the delete below only when there is one to go
     let left: bool = conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM folders WHERE {BROKEN})"), [], |r| r.get(0))?;
     if !left {
         return Ok(());
@@ -1107,11 +1128,17 @@ pub fn fts_search(conn: &Connection, query: &str, limit: usize) -> Result<Vec<i6
 }
 
 /// Sanitize free text into an FTS5 query: each token quoted, prefix-matched, AND-joined.
+/// A quote inside a word becomes a break, as unicode61 indexed it, so `צה"ל`
+/// is the phrase `צה ל`. Punctuation standing alone yields no FTS term and
+/// would make the whole AND match nothing, so it is dropped beside real words.
+/// A NUL would end the MATCH string early, so it is a break as well.
 pub fn build_fts_query(input: &str) -> String {
+    let has_term = |s: &str| s.chars().any(char::is_alphanumeric);
+    let any_term = has_term(input);
     input
         .split_whitespace()
-        .map(|tok| tok.replace('"', ""))
-        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.replace(['"', '\0'], " ").trim().to_string())
+        .filter(|tok| !tok.is_empty() && (!any_term || has_term(tok)))
         .map(|tok| format!("\"{tok}\"*"))
         .collect::<Vec<_>>()
         .join(" AND ")
@@ -1120,6 +1147,25 @@ pub fn build_fts_query(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each query reads through the index made for it: no walk of the whole
+    /// table, and no sort of it.
+    #[test]
+    fn frequent_queries_use_their_indexes() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let args = vec![rusqlite::types::Null; stmt.parameter_count()];
+            let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap().join("; ")
+        };
+        let folders = plan(crate::files::LIST_FOLDERS);
+        assert!(folders.contains("COVERING INDEX idx_files_folder"), "{folders}");
+        let clips = plan(&crate::clips::recent_sql());
+        assert!(clips.contains("idx_clips_recent") && !clips.contains("TEMP B-TREE"), "{clips}");
+        let shots = plan(crate::videos::OCR_SEARCH);
+        assert!(shots.contains("COVERING INDEX idx_video_shots_text"), "{shots}");
+    }
 
     /// Several threads open the same database at once, as the indexer, the
     /// bookmark sync and the video pass do at startup: every open succeeds.
@@ -1342,6 +1388,8 @@ mod tests {
         assert_eq!(hits("בבית English"), [2]);
         assert_eq!(hits("בַּיִת־עִבְרִית"), [2]);
         assert_eq!(hits("צה\"ל"), [4]);
+        assert_eq!(hits("צה\"ל - מלון"), [4], "a lone dash is not a term");
+        assert_eq!(hits("בבית & English"), [2]);
         assert_eq!(hits("מלכ"), [5]);
         assert!(hits("עבודה").is_empty());
         assert!(hits("לון").is_empty());
@@ -1449,6 +1497,31 @@ mod tests {
         migrate(&conn).unwrap();
         let a: i64 = conn.query_row("SELECT mtime FROM files WHERE path = '/w/a.zip'", [], |r| r.get(0)).unwrap();
         assert_eq!(a, 200);
+    }
+
+    #[test]
+    fn documents_indexed_before_their_text_was_read_right_are_walked_again_once() {
+        let conn = open_in_memory().unwrap();
+        conn.execute("INSERT INTO folders(id, path) VALUES (1, '/w')", []).unwrap();
+        for (ext, content) in [("docx", Some("ab")), ("PPTX", Some("ab")), ("txt", None), ("txt", Some("ab")), ("pdf", None), ("png", None)] {
+            conn.execute(
+                "INSERT INTO files(folder_id, path, name, ext, size, mtime, content)
+                 VALUES (1, (SELECT count(*) FROM files), 'n', ?1, 1, 100, ?2)",
+                rusqlite::params![ext, content],
+            )
+            .unwrap();
+        }
+        let mtimes = || -> Vec<i64> {
+            let mut stmt = conn.prepare("SELECT mtime FROM files ORDER BY id").unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        conn.execute("DELETE FROM meta WHERE key = 'document_text'", []).unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(mtimes(), [-1, -1, -1, 100, 100, 100]);
+        conn.execute("UPDATE files SET mtime = 200", []).unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(mtimes(), [200; 6], "once");
     }
 
     #[test]
@@ -1780,10 +1853,14 @@ mod tests {
         assert_eq!(build_fts_query("hello world"), "\"hello\"* AND \"world\"*");
         assert_eq!(build_fts_query("a \"b\" NOT"), "\"a\"* AND \"b\"* AND \"NOT\"*");
         assert_eq!(build_fts_query("  "), "");
+        assert_eq!(build_fts_query("a - b & c"), "\"a\"* AND \"b\"* AND \"c\"*");
+        assert_eq!(build_fts_query("++"), "\"++\"*", "callers still reach their substring match");
+        assert_eq!(build_fts_query("צה\"ל"), "\"צה ל\"*");
         // FTS operators are neutralized inside quotes
         let conn = open_in_memory().unwrap();
         upsert_repo(&conn, &sample(1, "a/b", "c")).unwrap();
         assert!(fts_search(&conn, "AND OR ( ) *", 5).is_ok());
+        assert!(fts_search(&conn, "a\0b \0", 5).is_ok());
     }
 
     #[test]

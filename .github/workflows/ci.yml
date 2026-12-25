@@ -31,6 +31,7 @@ jobs:
       - run: node scripts/tests/confirmed-action.mjs
       - run: node scripts/tests/format-notice.mjs
       - run: node scripts/tests/site-calculator.mjs
+      - run: node scripts/tests/palette.mjs
       - run: ./scripts/stage-windows-runtime.ps1
       - shell: pwsh
         run: |

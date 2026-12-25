@@ -1887,7 +1887,7 @@ input.query:active {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  direction: rtl; /* the file name end of a long path stays in view */
+  direction: rtl; /* the file name end of a long path stays in view; the text goes in <bdi dir="ltr"> */
   text-align: left;
 }
 /* the daily recall card's "kept N years ago" */
@@ -1974,7 +1974,7 @@ input.query:active {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  direction: rtl; /* ellipsis on the left, keep the tail (deepest dirs) visible */
+  direction: rtl; /* ellipsis on the left, keep the tail (deepest dirs) visible; the text goes in <bdi dir="ltr"> */
   text-align: left;
 }
 

@@ -63,11 +63,16 @@ pub(crate) async fn set_clipboard_enabled(
         db::meta_set(&conn, "clipboard_enabled", if enabled { "1" } else { "0" })
             .map_err(err_str)?;
     }
-    state.clip_watch.store(enabled, Ordering::SeqCst);
-    if enabled {
-        spawn_clip_watcher(app);
-    }
+    apply_clipboard_enabled(&app, enabled);
     Ok(())
+}
+
+/// Start or stop the clipboard history now, as the stored switch says.
+pub(crate) fn apply_clipboard_enabled(app: &AppHandle, enabled: bool) {
+    app.state::<AppState>().clip_watch.store(enabled, Ordering::SeqCst);
+    if enabled {
+        spawn_clip_watcher(app.clone());
+    }
 }
 
 #[tauri::command]
@@ -330,17 +335,7 @@ pub(crate) async fn copy_file_clip(state: State<'_, AppState>, path: String) -> 
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        let escaped = path.replace('\'', "''");
-        let status = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("Set-Clipboard -LiteralPath '{escaped}'"),
-            ])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .status()
-            .map_err(err_str)?;
+        let status = magpie_core::launch::copy_file_command(&path).status().map_err(err_str)?;
         if !status.success() {
             return Err("Set-Clipboard failed".into());
         }
