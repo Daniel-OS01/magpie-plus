@@ -1064,7 +1064,7 @@ function filesLabel(n: number): string {
 }
 
 function relTimeUnix(secs: number): string | null {
-  if (!secs) return null;
+  if (secs <= 0) return null; // unknown, or not read yet
   return relTimeFromMs(Date.now() - secs * 1000);
 }
 

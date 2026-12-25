@@ -557,6 +557,17 @@ impl<'a> Scan<'a> {
             // new: findable by name, with an mtime that makes it tried again
             Err(_) => (None, None, -1),
         };
+        // read again only because the size cap changed: a scan (PDF) still has
+        // no text of its own, and its OCR text is of this very version
+        if content.is_none() && self.known.get(&path_str).is_some_and(|old| old.mtime == -1 && old.size == size) {
+            let kept = self.conn.execute(
+                "UPDATE files SET mtime = ?1 WHERE path = ?2 AND content IS NOT NULL AND ocr_mtime = ?1",
+                params![mtime, path_str],
+            ).context("keep recognized text")?;
+            if kept > 0 {
+                return Ok(());
+            }
+        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -2566,6 +2577,28 @@ mod tests {
         assert_eq!(index_folders(&conn, |_| {}).unwrap().indexed, 3, "all read once they can be");
         assert_eq!(rows(), [(text("changed text"), false), (text("new text"), false), (None, true)]);
         assert_eq!(index_folders(&conn, |_| {}).unwrap().indexed, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_size_cap_keeps_the_recognized_text_of_a_scan() {
+        let dir = std::env::temp_dir().join(format!("magpie-cap-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write(&dir, "scan.pdf", "no text layer");
+        let conn = crate::db::open_in_memory().unwrap();
+        add_folder(&conn, &dir.to_string_lossy()).unwrap();
+        index_folders(&conn, |_| {}).unwrap();
+        conn.execute("UPDATE files SET content = 'seen by ocr', ocr_mtime = mtime", []).unwrap();
+        let row = || -> (Option<String>, bool) {
+            conn.query_row("SELECT content, mtime > 0 FROM files", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+        reread_all(&conn).unwrap();
+        index_folders(&conn, |_| {}).unwrap();
+        assert_eq!(row(), (Some("seen by ocr".into()), true));
+        // a changed scan is another matter: its text has to be recognized again
+        write(&dir, "scan.pdf", "another scan, no text layer");
+        index_folders(&conn, |_| {}).unwrap();
+        assert_eq!(row(), (None, true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
