@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { recordedKey, sendClipText, shortcutKey, tabIndex } from "../../src/palette.ts";
+import { recordedKey, sendClipText, shortcutKey, tabIndex, withoutClips } from "../../src/palette.ts";
 
 const press = (key, code, ...mods) => ({
   key,
@@ -58,3 +58,9 @@ assert.deepEqual(sent, ["a\nb"]);
 // An image query opens Local Files wherever the user moved that tab.
 assert.equal(tabIndex([{ id: "clips" }, { id: "local" }], "local"), 1);
 assert.equal(tabIndex([{ id: "clips" }], "local"), 0);
+
+// Deleting a clip twice hides that clip only, also in a list that changed.
+const rows = [{ kind: "clip", id: 1 }, { kind: "clip", id: 2 }, { kind: "file", id: 1 }];
+const once = withoutClips(rows, [1]);
+assert.deepEqual(once, rows.slice(1));
+assert.deepEqual(withoutClips(once, [1]), once);

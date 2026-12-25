@@ -1,5 +1,5 @@
 import { runConfirmedAction } from "./confirmed-action";
-import { recordedKey, sendClipText, shortcutKey, tabIndex } from "./palette";
+import { recordedKey, sendClipText, shortcutKey, tabIndex, withoutClips } from "./palette";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
@@ -3681,19 +3681,34 @@ export default function App() {
   const selLo = selAnchor == null ? selected : Math.min(selAnchor, selected);
   const selHi = selAnchor == null ? selected : Math.max(selAnchor, selected);
 
+  // clips whose delete has not come back: pressing again must not send it twice
+  const deletingClipsRef = useRef(new Set<number>());
   const deleteSelectedClips = useCallback(async () => {
-    const range = results.slice(selLo, selHi + 1).filter((r) => r.kind === "clip");
-    if (range.length === 0) return;
+    const ids = results
+      .slice(selLo, selHi + 1)
+      .filter((r) => r.kind === "clip")
+      .map((r) => r.id)
+      .filter((id) => !deletingClipsRef.current.has(id));
+    if (ids.length === 0) return;
+    ids.forEach((id) => deletingClipsRef.current.add(id));
     try {
-      for (const r of range) {
-        await invoke("delete_clip", { clipId: r.id });
+      for (const id of ids) {
+        await invoke("delete_clip", { clipId: id });
       }
-      setResults((rs) => rs.filter((_, i) => i < selLo || i > selHi));
-      setSelected(Math.max(0, Math.min(selLo, results.length - range.length - 1)));
-      setSelAnchor(null);
+      // the list may have changed since: go by id, not by position
+      const rows = resultsRef.current;
+      const left = withoutClips(rows, ids);
+      setResults((rs) => withoutClips(rs, ids));
+      if (left.length < rows.length) {
+        // the selected row stays selected; one that went hands over to the next
+        setSelected((s) => Math.max(0, Math.min(withoutClips(rows.slice(0, s), ids).length, left.length - 1)));
+        setSelAnchor(null);
+      }
       refreshStatus();
     } catch (e) {
       setLastError(String(e));
+    } finally {
+      ids.forEach((id) => deletingClipsRef.current.delete(id));
     }
   }, [results, selLo, selHi, refreshStatus]);
 

@@ -71,3 +71,9 @@ export function sendClipText(
 export function tabIndex(tabs: { id: string }[], id: string): number {
   return Math.max(0, tabs.findIndex((tab) => tab.id === id));
 }
+
+/// The rows without the clips that were deleted. By id: other kinds of rows
+/// number theirs from 1 too, and a position means another row by now.
+export function withoutClips<T extends { kind: string; id?: string | number }>(rows: T[], ids: number[]): T[] {
+  return rows.filter((r) => !(r.kind === "clip" && ids.includes(r.id as number)));
+}
