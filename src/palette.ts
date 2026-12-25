@@ -64,3 +64,8 @@ export function sendClipText(
   if (text) send(text);
   return text !== "";
 }
+
+/// Where a tab sits in the user's own order; the first tab when it is hidden.
+export function tabIndex(tabs: { id: string }[], id: string): number {
+  return Math.max(0, tabs.findIndex((tab) => tab.id === id));
+}

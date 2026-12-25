@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { recordedKey, sendClipText, shortcutKey } from "../../src/palette.ts";
+import { recordedKey, sendClipText, shortcutKey, tabIndex } from "../../src/palette.ts";
 
 const press = (key, code, ...mods) => ({
   key,
@@ -51,3 +51,7 @@ assert.equal(sendClipText([image, image], (text) => sent.push(text)), false);
 assert.deepEqual(sent, []);
 assert.equal(sendClipText([clip("a"), image, clip("b")], (text) => sent.push(text)), true);
 assert.deepEqual(sent, ["a\nb"]);
+
+// An image query opens Local Files wherever the user moved that tab.
+assert.equal(tabIndex([{ id: "clips" }, { id: "local" }], "local"), 1);
+assert.equal(tabIndex([{ id: "clips" }], "local"), 0);

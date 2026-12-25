@@ -1,5 +1,5 @@
 import { runConfirmedAction } from "./confirmed-action";
-import { recordedKey, sendClipText, shortcutKey } from "./palette";
+import { recordedKey, sendClipText, shortcutKey, tabIndex } from "./palette";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
@@ -2043,7 +2043,7 @@ export default function App() {
   const acceptImageQuery = useCallback((iq: ImageQuery) => {
     setQuery("");
     setImageQuery(iq);
-    setSourceIdx(0); // images live in the local source
+    setSourceIdx(tabIndex(sourcesRef.current, "local")); // images live in the local source
     setShowSettings(false);
     inputRef.current?.focus();
   }, []);
