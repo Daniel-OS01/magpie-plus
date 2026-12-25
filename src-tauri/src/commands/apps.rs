@@ -235,14 +235,7 @@ pub(crate) fn run_app_as_admin(app: AppHandle, state: State<'_, AppState>, targe
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        // single quotes are doubled for PowerShell's literal string
-        let literal = target.replace('\'', "''");
-        std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &format!("Start-Process -Verb RunAs -FilePath '{literal}'")])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .spawn()
-            .map_err(err_str)?;
+        magpie_core::launch::run_as_admin_command(&target).spawn().map_err(err_str)?;
         hide_palette(&app);
         Ok(())
     }

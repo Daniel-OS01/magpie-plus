@@ -330,17 +330,7 @@ pub(crate) async fn copy_file_clip(state: State<'_, AppState>, path: String) -> 
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        let escaped = path.replace('\'', "''");
-        let status = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("Set-Clipboard -LiteralPath '{escaped}'"),
-            ])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .status()
-            .map_err(err_str)?;
+        let status = magpie_core::launch::copy_file_command(&path).status().map_err(err_str)?;
         if !status.success() {
             return Err("Set-Clipboard failed".into());
         }

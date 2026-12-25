@@ -167,7 +167,34 @@ pub fn default_edit(path: &Path) -> Launch {
     }
 }
 
-/// Start what [`terminal_at`], [`editor_with`] or [`default_edit`] planned.
+/// Where a PowerShell script finds the path it works on.
+const PATH_VAR: &str = "MAGPIE_PATH";
+
+/// A fixed PowerShell script working on `path`, without a console window.
+/// The path travels in the environment, so no character in it is read as
+/// PowerShell; a script must take it from `$env:MAGPIE_PATH`.
+fn powershell_on(script: &'static str, path: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-Command", script]).env(PATH_VAR, path);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
+/// Windows: put the file itself on the clipboard.
+pub fn copy_file_command(path: &str) -> std::process::Command {
+    powershell_on("Set-Clipboard -LiteralPath $env:MAGPIE_PATH", path)
+}
+
+/// Windows: start a program elevated.
+pub fn run_as_admin_command(target: &str) -> std::process::Command {
+    powershell_on("Start-Process -Verb RunAs -FilePath $env:MAGPIE_PATH", target)
+}
+
+/// Start what one of the functions above planned.
 pub fn run(l: &Launch) -> Result<()> {
     #[cfg(target_os = "windows")]
     if l.shell_open {
@@ -262,6 +289,43 @@ mod tests {
                 let headless_linux_ok = cfg!(all(unix, not(target_os = "macos")));
                 assert!(headless_linux_ok, "{e}");
             }
+        }
+    }
+
+    /// Names Windows allows whose characters mean something to a shell.
+    const ODD_NAMES: [&str; 6] = [
+        r"C:\apps\it's.txt",
+        "C:\\apps\\it\u{2018}s\u{2019} \u{201a}\u{201b}.txt",
+        "C:\\apps\\\u{201c}a\u{201d}\u{201e}.txt",
+        r"C:\apps\a&b.lnk",
+        r"C:\apps\100%PATH%.lnk",
+        r"C:\apps\a;b $(c) `d.txt",
+    ];
+
+    #[test]
+    fn powershell_gets_the_path_as_data() {
+        let make: [fn(&str) -> std::process::Command; 2] = [copy_file_command, run_as_admin_command];
+        for command in make {
+            let args = |c: &std::process::Command| c.get_args().map(|a| a.to_os_string()).collect::<Vec<_>>();
+            let plain = args(&command("plain"));
+            assert!(plain.last().unwrap().to_string_lossy().contains(&format!("$env:{PATH_VAR}")));
+            for name in ODD_NAMES {
+                let cmd = command(name);
+                assert_eq!(cmd.get_program(), "powershell");
+                assert_eq!(args(&cmd), plain, "the script changed with {name}");
+                assert_eq!(cmd.get_envs().collect::<Vec<_>>(), [(PATH_VAR.as_ref(), Some(name.as_ref()))]);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_real_powershell_reads_the_path_unchanged() {
+        for name in ODD_NAMES {
+            // as UTF-16 numbers: the console code page cannot carry every name
+            let out = powershell_on("[int[]][char[]]$env:MAGPIE_PATH -join ','", name).output().unwrap();
+            let want = name.encode_utf16().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want, "{}", String::from_utf8_lossy(&out.stderr));
         }
     }
 
