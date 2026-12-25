@@ -49,26 +49,21 @@ fn limits_from(conn: &Connection) -> Limits {
 /// The text a file is indexed with. Every file is indexed by name; content
 /// is extracted only for types we understand and only under the size cap.
 /// Anything else (binaries, video, oversized files) stays findable by name.
-fn content_of(path: &Path, name: &Path, len: u64, limits: Limits) -> Option<String> {
+/// An error means the file could not be read now, not that it has no text.
+fn content_of(path: &Path, name: &Path, len: u64, limits: Limits) -> std::io::Result<Option<String>> {
     if is_image(name) {
-        None // pixels are indexed via SigLIP, not as text
-    } else if is_pdf(name) {
-        (len <= limits.doc_bytes)
-            .then(|| extract_pdf_text(path, limits.char_cap))
-            .flatten()
-    } else if is_office(name) {
-        (len <= limits.doc_bytes)
-            .then(|| extract_office_text(path, limits.char_cap))
-            .flatten()
+        Ok(None) // pixels are indexed via SigLIP, not as text
+    } else if is_pdf(name) && len <= limits.doc_bytes {
+        while_readable(path, || extract_pdf_text(path, limits.char_cap))
+    } else if is_office(name) && len <= limits.doc_bytes {
+        while_readable(path, || extract_office_text(path, limits.char_cap))
     } else if is_zip(name) {
         // no size cap: only the entry list at the end of the file is read
-        zip_listing(path, limits.char_cap)
-    } else if is_text_ext(name) {
-        (len <= limits.file_bytes)
-            .then(|| read_text_full(path, limits))
-            .flatten()
+        while_readable(path, || zip_listing(path, limits.char_cap))
+    } else if is_text_ext(name) && len <= limits.file_bytes {
+        while_readable(path, || read_text_full(path, limits))
     } else {
-        None // unknown type: name-only
+        Ok(None) // unknown type or oversized: name-only
     }
 }
 
@@ -79,7 +74,7 @@ pub fn text_of_unindexed(path: &Path, name: &Path) -> Option<String> {
     let len = std::fs::metadata(path).ok()?.len();
     let bytes = DEFAULT_MAX_FILE_MB * 1024 * 1024;
     let limits = Limits { file_bytes: bytes, doc_bytes: bytes.max(MAX_PDF_SIZE), char_cap: CONTENT_CHAR_CAP };
-    content_of(path, name, len, limits)
+    content_of(path, name, len, limits).ok().flatten()
 }
 
 /// Binary sniff window (a NUL in the first 8KB marks a file as binary).
@@ -548,7 +543,20 @@ impl<'a> Scan<'a> {
                 return Ok(());
             }
         }
-        let content = content_of(path, path, meta.len(), self.limits);
+        let read = if image {
+            while_readable(path, || open_image(path).ok().and_then(|img| make_thumb(&img, FILE_THUMB_EDGE)))
+                .map(|thumb| (None, thumb))
+        } else {
+            content_of(path, path, meta.len(), self.limits).map(|content| (content, None))
+        };
+        let (content, thumb, mtime) = match read {
+            Ok((content, thumb)) => (content, thumb, mtime),
+            // locked or offline for now: what the index has stays, and its
+            // old mtime makes the next scan try again
+            Err(_) if self.known.contains_key(&path_str) => return Ok(()),
+            // new: findable by name, with an mtime that makes it tried again
+            Err(_) => (None, None, -1),
+        };
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -556,11 +564,6 @@ impl<'a> Scan<'a> {
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase());
-        let thumb = if image {
-            open_image(path).ok().and_then(|img| make_thumb(&img, FILE_THUMB_EDGE))
-        } else {
-            None
-        };
         self.conn.execute(
             "INSERT INTO files(folder_id, path, name, ext, size, mtime, content, changed, thumb, thumb_revision)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -2514,6 +2517,75 @@ mod tests {
         image::DynamicImage::new_rgb8(4, 4).save(dir.join("away.png")).unwrap();
         assert_eq!(run(), 1);
         assert_eq!(dims(), [(1, 1), (2, 0)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file is moved away between the walk's stat and the read, which
+    /// fails for every user (root ignores permissions).
+    #[test]
+    fn a_changed_file_that_cannot_be_read_keeps_its_row_and_is_retried() {
+        let dir = std::env::temp_dir().join(format!("magpie-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write(&dir, "in/a.txt", "old text");
+        image::DynamicImage::new_rgb8(4, 4).save(dir.join("in/p.png")).unwrap();
+        let conn = crate::db::open_in_memory().unwrap();
+        let folder = add_folder(&conn, &dir.join("in").to_string_lossy()).unwrap();
+        let root = PathBuf::from(&list_folders(&conn).unwrap()[0].path);
+        index_folders(&conn, |_| {}).unwrap();
+        conn.execute("UPDATE files SET content = 'seen by ocr' WHERE name = 'p.png'", []).unwrap();
+
+        write(&root, "a.txt", "changed text");
+        image::DynamicImage::new_rgb8(40, 40).save(root.join("p.png")).unwrap();
+        write(&root, "new.txt", "new text");
+        let names = ["a.txt", "new.txt", "p.png"];
+        let scan_while_away = || {
+            let mut scan = Scan::new(&conn).unwrap();
+            for name in names {
+                let meta = std::fs::metadata(root.join(name)).unwrap();
+                std::fs::rename(root.join(name), dir.join(name)).unwrap();
+                scan.upsert(folder, &root.join(name), &meta).unwrap();
+                std::fs::rename(dir.join(name), root.join(name)).unwrap();
+            }
+            scan.prune(|_| true).unwrap();
+            (scan.report.indexed, scan.report.removed)
+        };
+        let rows = || -> Vec<(Option<String>, bool)> {
+            let mut stmt = conn.prepare("SELECT content, thumb IS NOT NULL FROM files ORDER BY name").unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let text = |s: &str| Some(s.to_string());
+        let kept = vec![(text("old text"), false), (None, false), (text("seen by ocr"), true)];
+        assert_eq!(scan_while_away(), (1, 0), "only the new file is added, by name");
+        assert_eq!(rows(), kept);
+        let writes = conn.total_changes();
+        assert_eq!(scan_while_away(), (0, 0));
+        assert_eq!(conn.total_changes(), writes, "a file that stays unreadable writes nothing");
+        assert_eq!(rows(), kept);
+
+        assert_eq!(index_folders(&conn, |_| {}).unwrap().indexed, 3, "all read once they can be");
+        assert_eq!(rows(), [(text("changed text"), false), (text("new text"), false), (None, true)]);
+        assert_eq!(index_folders(&conn, |_| {}).unwrap().indexed, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_document_locked_by_another_program_keeps_its_text() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("magpie-locked-{}", std::process::id()));
+        write(&dir, "a.txt", "old text");
+        let conn = crate::db::open_in_memory().unwrap();
+        add_folder(&conn, &dir.to_string_lossy()).unwrap();
+        index_folders(&conn, |_| {}).unwrap();
+        write(&dir, "a.txt", "changed text");
+        let content = || conn.query_row("SELECT content FROM files", [], |r| r.get::<_, String>(0)).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("a.txt")).unwrap();
+        assert_eq!(index_folders(&conn, |_| {}).unwrap().indexed, 0);
+        assert_eq!(content(), "old text");
+        drop(lock);
+        assert_eq!(index_folders(&conn, |_| {}).unwrap().indexed, 1);
+        assert_eq!(content(), "changed text");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
