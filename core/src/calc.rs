@@ -46,7 +46,7 @@ pub fn eval(query: &str) -> Option<CalcResult> {
     if !ok_chars || !has_op {
         return None;
     }
-    let mut p = Parser { s: q.as_bytes(), i: 0, used_base_literal: false };
+    let mut p = Parser { s: q.as_bytes(), i: 0, used_base_literal: false, largest: 0.0 };
     let v = p.expr(0)?;
     p.skip_ws();
     if p.i != p.s.len() || !v.is_finite() {
@@ -88,7 +88,7 @@ fn significant6(v: f64) -> String {
 }
 
 fn fmt_num(v: f64) -> String {
-    // at or under 1e-12 it is float noise (0.1+0.2-0.3), shown as 0
+    // at or under 1e-12 there is nothing to read but zeros, shown as 0
     if v.abs() < SMALL && v.abs() > 1e-12 {
         significant6(v)
     } else if v.fract() == 0.0 && v.abs() < 1e15 {
@@ -104,9 +104,25 @@ struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     used_base_literal: bool,
+    /// The largest number added or subtracted so far; it sets the rounding
+    /// error a sum can carry.
+    largest: f64,
 }
 
 impl Parser<'_> {
+    /// A small sum keeps only the digits its terms can carry: 0.1+0.2-0.3 and
+    /// 100000.1-100000-0.1 are 0, 1000000.0001-1000000 is 0.0001.
+    fn sum(&mut self, a: f64, b: f64) -> f64 {
+        self.largest = self.largest.max(a.abs()).max(b.abs());
+        let v = a + b;
+        if v == 0.0 || v.abs() >= SMALL {
+            return v;
+        }
+        let noise = self.largest * 4.0 * f64::EPSILON;
+        let scale = 10f64.powi((-noise.log10()).floor().min(300.0) as i32);
+        (v * scale).round() / scale
+    }
+
     fn skip_ws(&mut self) {
         while self.i < self.s.len() && self.s[self.i] == b' ' {
             self.i += 1;
@@ -149,8 +165,8 @@ impl Parser<'_> {
             self.i += 1;
             let rhs = self.expr(r_bp)?;
             lhs = match op {
-                b'+' => lhs + rhs,
-                b'-' => lhs - rhs,
+                b'+' => self.sum(lhs, rhs),
+                b'-' => self.sum(lhs, -rhs),
                 b'*' => lhs * rhs,
                 b'/' => lhs / rhs,
                 b'%' => {
@@ -262,8 +278,7 @@ fn eval_conversion(q: &str) -> Option<CalcResult> {
             _ => n,
         };
         let unit = if to_c { "°C" } else { "°F" };
-        let v = if v.abs() < SMALL { v } else { round6(v) };
-        return Some(CalcResult { value: format!("{} {unit}", fmt_num(v)), alt: None });
+        return Some(CalcResult { value: format!("{} {unit}", fmt_num(round6(v))), alt: None });
     }
     for table in [DATA, LENGTH, MASS] {
         if let (Some((_, ff)), Some((tn, tf))) = (find_unit(table, from_txt), find_unit(table, to_txt)) {
@@ -420,7 +435,11 @@ mod tests {
         assert_eq!(v("100 b to gb"), "0.0000000931323 GB");
         assert_eq!(v("1 b to tb"), "0.000000000000909495 TB");
         assert_eq!(v("0.1+0.2-0.3"), "0");
-        assert_eq!(v("0.3-0.2-0.1"), "0");
+        for noise in ["0.3-0.2-0.1", "100000.1-100000-0.1", "1000000.1-1000000-0.1", "(0.1+0.2-0.3)*1000000"] {
+            assert_eq!(v(noise), "0", "{noise}");
+        }
+        assert_eq!(v("1000000.0001-1000000"), "0.0001");
+        assert_eq!(v("-17.7777777778 c to f"), "0 °F");
     }
 
     #[test]

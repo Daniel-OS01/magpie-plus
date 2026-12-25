@@ -1869,7 +1869,7 @@ pub fn files_matching(
     }
     if let Some(days) = f.within_days {
         clauses.push("mtime >= ?".into());
-        args.push(Value::Integer(now - days * 86_400));
+        args.push(Value::Integer(now.saturating_sub(days.saturating_mul(86_400))));
     }
     for p in &f.in_paths {
         clauses.push("instr(lower(path), ?) > 0".into());
@@ -2093,6 +2093,11 @@ mod tests {
         assert_eq!(paths(changed_between(&conn, 50, 500, 10).unwrap()), vec!["/w/b@200", "/w/copied@150", "/w/a@100"]);
         assert_eq!(paths(changed_between(&conn, 50, 500, 1).unwrap()), vec!["/w/b@200"], "limit applies");
         assert!(changed_between(&conn, 300, 500, 10).unwrap().is_empty());
+        // a span longer than time itself: every file, and no overflow
+        for q in ["99999999999999999d", "5000000000000000000w"] {
+            let hits = files_matching(&conn, &crate::filters::parse(q).0, 10_000, 10).unwrap();
+            assert_eq!(hits.len(), 5, "{q}");
+        }
         let plan: String = conn
             .query_row(
                 "EXPLAIN QUERY PLAN SELECT id FROM files WHERE changed >= 1 AND changed <= 2 ORDER BY changed DESC",
