@@ -771,6 +771,33 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_clip_leaves_no_text_or_vectors() {
+        let conn = crate::db::open_in_memory().unwrap();
+        record_clip(&conn, "private words", 100, DEFAULT_MAX_LEN).unwrap();
+        record_clip(&conn, "other words", 200, DEFAULT_MAX_LEN).unwrap();
+        conn.execute_batch(
+            "INSERT INTO clip_vecs SELECT id, 'h', 1, x'00' FROM clips;
+             INSERT INTO clip_image_vecs SELECT id, 1, x'00' FROM clips;",
+        )
+        .unwrap();
+        let id = clips_fts_search(&conn, "private", 10).unwrap()[0];
+        delete_clip(&conn, id).unwrap();
+        assert!(clips_fts_search(&conn, "private", 10).unwrap().is_empty());
+        assert_eq!(clips_fts_search(&conn, "words", 10).unwrap().len(), 1, "the other clip stays");
+        for table in ["clips", "clip_vecs", "clip_image_vecs"] {
+            let col = if table == "clips" { "id" } else { "clip_id" };
+            let (all, gone): (i64, i64) = conn
+                .query_row(
+                    &format!("SELECT COUNT(*), COUNT(*) FILTER (WHERE {col} = ?1) FROM {table}"),
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((all, gone), (1, 0), "{table}");
+        }
+    }
+
+    #[test]
     fn fts_and_retention() {
         let conn = crate::db::open_in_memory().unwrap();
         record_clip(&conn, "ffmpeg -i input.mp4 -c:v libx264 out.mp4", 1000, DEFAULT_MAX_LEN).unwrap();

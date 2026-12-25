@@ -617,6 +617,11 @@ pub(crate) async fn set_watch(app: AppHandle, state: State<'_, AppState>, enable
         db::meta_set(&conn, "watch_enabled", if enabled { "1" } else { "0" }).map_err(err_str)?;
     }
     // waited for, so the status read right after shows the switch applied
+    apply_watch(app, enabled).await
+}
+
+/// Rebuild or drop the watcher as the stored switch says, then walk if on.
+pub(crate) async fn apply_watch(app: AppHandle, enabled: bool) -> Result<(), String> {
     let again = app.clone();
     tauri::async_runtime::spawn_blocking(move || rewatch_now(&again)).await.map_err(err_str)?;
     if enabled {
