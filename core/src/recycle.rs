@@ -1372,6 +1372,23 @@ mod tests {
     }
 
     #[test]
+    fn emptying_the_bin_drops_the_listing() {
+        let _turn = CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let count = |n: usize| cached_with(false, Reach::Home, || Ok(vec![item("x", None, 0); n])).unwrap().len();
+        forget_listing();
+        assert_eq!(count(2), 2);
+        crate::syscmd::act("lock", || Ok(())).unwrap();
+        assert_eq!(count(0), 2, "another command leaves it");
+        crate::syscmd::act("empty_trash", || Ok(())).unwrap();
+        assert_eq!(count(0), 0);
+        forget_listing();
+        assert_eq!(count(2), 2);
+        assert!(crate::syscmd::act("empty_trash", || bail!("denied")).is_err());
+        assert_eq!(count(1), 1, "part of it may be gone after an error");
+        forget_listing();
+    }
+
+    #[test]
     fn a_listing_overtaken_by_a_forget_is_not_kept() {
         let _turn = CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // something entered the bin while this listing was being read

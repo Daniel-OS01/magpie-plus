@@ -186,9 +186,30 @@ pub fn run(id: &str) -> Result<String> {
     }
     match PANES.iter().find(|p| p.id == id) {
         Some(p) => open_pane(p)?,
-        None => imp::run(id)?,
+        None => act(id, || imp::run(id))?,
     }
     Ok(what)
+}
+
+/// Run a command's action. Emptying the bin drops its cached listing, also
+/// after an error: part of the bin may be gone.
+pub(crate) fn act(id: &str, action: impl FnOnce() -> Result<()>) -> Result<()> {
+    let r = action();
+    if id == "empty_trash" {
+        crate::recycle::forget_listing();
+    }
+    r
+}
+
+/// What an error of SHEmptyRecycleBinW means. An already empty bin answers
+/// E_UNEXPECTED, which is no failure here.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn empty_bin_error(hresult: i32, message: &str) -> Result<()> {
+    const E_UNEXPECTED: i32 = 0x8000_FFFF_u32 as i32;
+    match hresult {
+        E_UNEXPECTED => Ok(()),
+        _ => Err(anyhow!("empty recycle bin: {message}")),
+    }
 }
 
 /// Open a settings page (see [`Pane`]). Opening, not running: the shell's
@@ -264,10 +285,9 @@ mod imp {
             "empty_trash" => {
                 use windows::Win32::UI::Shell::{SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOSOUND};
                 // SAFETY: null window and root mean every drive's bin. The
-                // palette already asked; an empty bin reports an error code
-                // that is not a failure for us
-                let _ = unsafe { SHEmptyRecycleBinW(None, None, SHERB_NOCONFIRMATION | SHERB_NOSOUND) };
-                Ok(())
+                // palette already asked
+                unsafe { SHEmptyRecycleBinW(None, None, SHERB_NOCONFIRMATION | SHERB_NOSOUND) }
+                    .or_else(|e| super::empty_bin_error(e.code().0, &e.to_string()))
             }
             "dark_mode" => toggle_dark_mode(),
             _ => Err(anyhow!("unknown command {id:?}")),
@@ -425,6 +445,13 @@ mod tests {
         assert_eq!(ids("dark")[0], "dark_mode");
         assert_eq!(ids("trash")[0], "empty_trash");
         assert_eq!(ids("回收站")[0], "empty_trash");
+    }
+
+    #[test]
+    fn emptying_the_bin_reports_real_errors_only() {
+        assert!(empty_bin_error(0x8000_FFFF_u32 as i32, "Catastrophic failure").is_ok(), "already empty");
+        let e = empty_bin_error(0x8007_0005_u32 as i32, "Access is denied. (0x80070005)").unwrap_err();
+        assert!(e.to_string().contains("Access is denied"), "{e}");
     }
 
     #[test]

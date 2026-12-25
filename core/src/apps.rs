@@ -2,7 +2,9 @@
 //! and matches them by name. No indexing/DB — the list is small and rebuilt
 //! on demand, then filtered per keystroke.
 
-use anyhow::{anyhow, Result};
+#[cfg(not(target_os = "windows"))]
+use anyhow::anyhow;
+use anyhow::Result;
 use serde::Serialize;
 use std::path::PathBuf;
 
@@ -719,16 +721,7 @@ fn matches_initials(q: &str, raw: &str) -> bool {
 pub fn launch_app(target: &str) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
-        // ShellExecute via `cmd start` resolves .lnk targets and arguments.
-        // cmd is a console program and the app a GUI one, so without
-        // CREATE_NO_WINDOW every launch would flash a console window; `start`
-        // still gives a console target its own window.
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("cmd")
-            .args(["/c", "start", "", target])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .spawn()
-            .map_err(|e| anyhow!("launch: {e}"))?;
+        crate::launch::run(&crate::launch::app_with_shell(target))?;
     }
     #[cfg(target_os = "macos")]
     {

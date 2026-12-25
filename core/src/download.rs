@@ -121,7 +121,16 @@ fn fetch_into_part(
     if start > 0 {
         req = req.header("Range", &format!("bytes={start}-"));
     }
-    let response = req.call().map_err(|e| anyhow::anyhow!("GET failed: {e}"))?;
+    let response = match req.call() {
+        Ok(response) => response,
+        // the range starts at or past the end: the part is already complete
+        // or stale. It is not verified, so drop it and let the retry restart.
+        Err(ureq::Error::StatusCode(416)) if start > 0 => {
+            std::fs::remove_file(part)?;
+            bail!("HTTP 416 for a {start} byte partial file, restarting");
+        }
+        Err(e) => bail!("GET failed: {e}"),
+    };
     let status = response.status().as_u16();
     if status != 200 && status != 206 {
         bail!("HTTP {status}");
@@ -283,6 +292,55 @@ mod tests {
         assert_eq!(got, payload, "resumed bytes are correct, not repeated");
         assert_eq!(last.0, payload.len() as u64);
         assert!(!dir.join("blob.bin.part").exists(), "part file renamed away");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A part that already holds every byte (the final rename failed or never
+    /// ran) makes the server answer 416; that must not stick forever.
+    #[test]
+    fn a_complete_part_file_is_recovered() {
+        let payload = b"complete model weights".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = payload.clone();
+        // never joined, so a failing run cannot hang on a pending accept
+        std::thread::spawn(move || {
+            for sock in listener.incoming().take(4) {
+                let mut sock = sock.unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut ranged = false;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let line = line.trim().to_ascii_lowercase();
+                    ranged |= line.starts_with("range:");
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                let (status, body): (&str, &[u8]) = if ranged {
+                    ("416 Range Not Satisfiable", b"")
+                } else {
+                    ("200 OK", &served)
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(head.as_bytes()).unwrap();
+                sock.write_all(body).unwrap();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("magpie-dl416-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("blob.bin");
+        std::fs::write(dir.join("blob.bin.part"), &payload).unwrap();
+        fetch_file(&format!("http://127.0.0.1:{port}/blob.bin"), &dest, &mut |_, _| {}).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        assert!(!dir.join("blob.bin.part").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
