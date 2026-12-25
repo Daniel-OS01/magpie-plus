@@ -154,15 +154,27 @@ fn unzip_single(zip_path: &std::path::Path, dest: &std::path::Path) -> Result<()
             if let Some(dir) = dest.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            let mut out = std::fs::File::create(dest)?;
-            std::io::copy(&mut entry, &mut out)?;
-            drop(out);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755))?;
+            // `dest` counts as a working ffmpeg once it exists, so it must
+            // only ever appear complete
+            let mut tmp = dest.as_os_str().to_os_string();
+            tmp.push(".tmp");
+            let tmp = std::path::PathBuf::from(tmp);
+            let written = (|| -> Result<()> {
+                let mut out = std::fs::File::create(&tmp)?;
+                std::io::copy(&mut entry, &mut out)?;
+                drop(out);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+                }
+                std::fs::rename(&tmp, dest)?;
+                Ok(())
+            })();
+            if written.is_err() {
+                let _ = std::fs::remove_file(&tmp);
             }
-            return Ok(());
+            return written;
         }
     }
     Err(anyhow!("no ffmpeg binary inside {}", zip_path.display()))
@@ -743,6 +755,40 @@ mod tests {
     fn hist_of(color: [u8; 3]) -> [f32; BINS] {
         let px: Vec<u8> = color.iter().copied().cycle().take(3 * 100).collect();
         histogram(&px)
+    }
+
+    #[test]
+    fn a_failed_unpack_leaves_no_ffmpeg_behind() {
+        use std::io::Write;
+        let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        let dir = std::env::temp_dir().join(format!("magpie-unzip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("ffmpeg.zip");
+        let dest = dir.join("out").join(name);
+        let payload = b"pretend this is ffmpeg";
+
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file(name, stored).unwrap();
+        writer.write_all(payload).unwrap();
+        let good = writer.finish().unwrap().into_inner();
+
+        // one flipped data byte: the CRC check fails after the bytes are out
+        let mut bad = good.clone();
+        let at = bad.windows(payload.len()).position(|w| w == payload).unwrap();
+        bad[at] ^= 1;
+        std::fs::write(&zip_path, &bad).unwrap();
+        assert!(unzip_single(&zip_path, &dest).is_err());
+        assert!(!dest.exists(), "a corrupt ffmpeg was left in place");
+        assert_eq!(std::fs::read_dir(dest.parent().unwrap()).unwrap().count(), 0);
+
+        std::fs::write(&zip_path, &good).unwrap();
+        unzip_single(&zip_path, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        assert_eq!(std::fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
