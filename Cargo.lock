@@ -3787,6 +3787,7 @@ dependencies = [
  "pdf-inspector",
  "pinyin",
  "plist",
+ "png 0.18.1",
  "qrcode",
  "rayon",
  "regex",

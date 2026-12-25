@@ -21,6 +21,7 @@ pub mod github;
 pub mod handy;
 mod hebrew;
 pub mod history;
+mod large_image;
 pub mod launch;
 pub mod models;
 pub mod ocr;
