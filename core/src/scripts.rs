@@ -330,7 +330,8 @@ pub struct Output {
 }
 
 /// What a script printed, as text. cmd and PowerShell print in the console
-/// (OEM) code page when their output goes to a pipe.
+/// (OEM) code page when their output goes to a pipe; Python is told to use
+/// UTF-8 (see `run`).
 fn decode_output(b: &[u8]) -> String {
     #[cfg(windows)]
     let page = Some(unsafe { windows::Win32::Globalization::GetOEMCP() });
@@ -505,6 +506,9 @@ pub fn run(script: &Script, given: &[String], timeout: Duration) -> Result<Outpu
         cmd.args(&pre).arg(path);
     }
     cmd.args(&args).current_dir(&dir).env("MAGPIE", "1");
+    // Python writes to a pipe in the ANSI page, not the console's; its
+    // streams only, so what a script reads and writes in files stays as it is
+    cmd.env("PYTHONIOENCODING", "utf-8");
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -713,6 +717,21 @@ mod tests {
         if unsafe { windows::Win32::Globalization::GetOEMCP() } == 936 {
             assert_eq!(decode_output(&gbk), "你好 世界");
         }
+    }
+
+    #[test]
+    fn python_is_told_to_print_utf8() {
+        let d = tmp("python-utf8");
+        let (name, body) = if cfg!(windows) {
+            ("enc.cmd", "@echo off\r\nREM @raycast.title Enc\r\necho %PYTHONIOENCODING%\r\n")
+        } else {
+            ("enc.sh", "#!/bin/sh\n# @raycast.title Enc\necho $PYTHONIOENCODING\n")
+        };
+        std::fs::write(d.join(name), body).unwrap();
+        let s = parse(&d.join(name), body).unwrap();
+        let out = run(&s, &[], Duration::from_secs(20)).unwrap();
+        assert_eq!(out.stdout.trim(), "utf-8", "{}", out.stderr);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
