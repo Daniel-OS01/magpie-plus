@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { recordedKey, sendClipText, shortcutKey, tabIndex, withoutClips } from "../../src/palette.ts";
 
 const press = (key, code, ...mods) => ({
@@ -64,3 +65,14 @@ const rows = [{ kind: "clip", id: 1 }, { kind: "clip", id: 2 }, { kind: "file", 
 const once = withoutClips(rows, [1]);
 assert.deepEqual(once, rows.slice(1));
 assert.deepEqual(withoutClips(once, [1]), once);
+
+// A class that turns right to left for its ellipsis must isolate the path in
+// it, or a Hebrew folder lands on the wrong side and "/" at the far end.
+const read = (file) => readFileSync(new URL(`../../src/${file}`, import.meta.url), "utf8");
+const rtl = [...read("App.css").matchAll(/^\.([\w-]+) \{[^}]*direction: rtl;/gm)].map((m) => m[1]);
+assert.deepEqual(rtl, ["pv-ws-target", "folder-path"]);
+const spans = [...(read("App.tsx") + read("PreviewWindow.tsx")).matchAll(/className="([^"]*)"[^>]*>(?=\s*(<bdi dir="ltr">)?)/g)].filter((m) =>
+  m[1].split(" ").some((name) => rtl.includes(name)),
+);
+assert.equal(spans.length, 6);
+for (const [span, , bdi] of spans) assert.ok(bdi, span);

@@ -5814,7 +5814,7 @@ export default function App() {
                               <span className="place-main">
                                 <span className="place-name">{t(PLACE_LABELS[p.kind] ?? p.kind)}</span>
                                 <span className="folder-path" title={p.path}>
-                                  {p.path}
+                                  <bdi dir="ltr">{p.path}</bdi>
                                 </span>
                               </span>
                               <span className="place-note">
@@ -5860,7 +5860,7 @@ export default function App() {
                         {folders.map((f) => (
                           <div key={f.id} className="folder-row">
                             <span className="folder-path" title={f.path}>
-                              {f.path}
+                              <bdi dir="ltr">{f.path}</bdi>
                             </span>
                             {f.unreachable && (
                               <span
@@ -5919,7 +5919,7 @@ export default function App() {
                       <div className="folder-list">
                         {pinnedFolders.map((p, i) => (
                           <div key={p} className="folder-row pin-row">
-                            <span className="folder-path mono-wrap">{p}</span>
+                            <span className="folder-path mono-wrap"><bdi dir="ltr">{p}</bdi></span>
                             <button
                               className="folder-remove"
                               title={t("Move up")}
@@ -6539,7 +6539,7 @@ export default function App() {
                         {(status?.app_folders ?? []).map((p) => (
                           <div key={p} className="folder-row">
                             <span className="folder-path" title={p}>
-                              {p}
+                              <bdi dir="ltr">{p}</bdi>
                             </span>
                             <button
                               className="folder-remove"
@@ -8165,7 +8165,7 @@ export function PreviewPane({
                       {relTimeUnix(f.mtime) && <span className="pv-meta"> · {relTimeUnix(f.mtime)}</span>}
                     </span>
                     <span className="pv-meta pv-ws-target" title={f.path}>
-                      {f.path}
+                      <bdi dir="ltr">{f.path}</bdi>
                     </span>
                   </li>
                 ))}
@@ -8190,7 +8190,7 @@ export function PreviewPane({
               <li key={`${it.kind}-${it.target}`}>
                 <span className="pv-ws-title">{it.title}</span>
                 <span className="pv-meta pv-ws-target" title={it.target}>
-                  {it.target}
+                  <bdi dir="ltr">{it.target}</bdi>
                 </span>
               </li>
             ))}
