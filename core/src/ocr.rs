@@ -499,6 +499,44 @@ fn rec_charset(rec: &Session) -> Result<Vec<String>> {
     Ok(charset)
 }
 
+#[derive(Debug)]
+struct Box2 {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+}
+
+struct Comp {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    count: u32,
+    sum: f32,
+}
+
+impl Comp {
+    fn new(x: usize, y: usize) -> Self {
+        Self { x0: x, y0: y, x1: x, y1: y, count: 0, sum: 0.0 }
+    }
+    fn absorb(&mut self, x: usize, y: usize, p: f32) {
+        self.x0 = self.x0.min(x);
+        self.y0 = self.y0.min(y);
+        self.x1 = self.x1.max(x);
+        self.y1 = self.y1.max(y);
+        self.count += 1;
+        self.sum += p;
+    }
+    fn score(&self) -> f32 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.sum / self.count as f32
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,43 +590,5 @@ mod tests {
         assert!(err.to_string().contains("SHA-256 mismatch"));
         assert!(err.to_string().contains(RIVOK_REVISION));
         Ok(())
-    }
-}
-
-#[derive(Debug)]
-struct Box2 {
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-}
-
-struct Comp {
-    x0: usize,
-    y0: usize,
-    x1: usize,
-    y1: usize,
-    count: u32,
-    sum: f32,
-}
-
-impl Comp {
-    fn new(x: usize, y: usize) -> Self {
-        Self { x0: x, y0: y, x1: x, y1: y, count: 0, sum: 0.0 }
-    }
-    fn absorb(&mut self, x: usize, y: usize, p: f32) {
-        self.x0 = self.x0.min(x);
-        self.y0 = self.y0.min(y);
-        self.x1 = self.x1.max(x);
-        self.y1 = self.y1.max(y);
-        self.count += 1;
-        self.sum += p;
-    }
-    fn score(&self) -> f32 {
-        if self.count == 0 {
-            0.0
-        } else {
-            self.sum / self.count as f32
-        }
     }
 }
