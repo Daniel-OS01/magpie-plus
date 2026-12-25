@@ -3,10 +3,11 @@
 //! a clip still gives the full text; only what is drawn on screen, and what
 //! the MCP server hands to other programs, is masked.
 //!
-//! Three signals, all local:
+//! Four signals, all local:
 //! - keys with a published shape (GitHub, OpenAI, AWS, Slack, …), found
 //!   anywhere in the text, so a pasted `.env` masks just the key;
-//! - the value in `password = …` / `API_KEY: …` / `密码：…`;
+//! - the value in `password = …` / `API_KEY: …` / `密码：…` / `סיסמה: …`;
+//! - the password in a `scheme://user:password@host` address;
 //! - a whole clip that is one word mixing three kinds of characters, the way
 //!   generated passwords do. A few identifiers look like that too; the cost
 //!   of such a miss is one click to show it.
@@ -45,7 +46,7 @@ fn assignments() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(concat!(
-            r#"(?i)(?:\b[\w\-]*?(?:password|passwd|pwd|secret|token|api_?key|apikey|access_?key)|密码|口令)"#,
+            r#"(?i)(?:\b[\w\-]*?(?:password|passwd|pwd|secret|token|api_?key|apikey|access_?key)|密码|口令|סיסמה|סיסמא|סיסמת|סיסמתי|קוד גישה)"#,
             r#"["']?[ \t]*[:=：][ \t]*["']?([^\s"',;]+)"#
         ))
         .expect("assignment pattern")
@@ -55,8 +56,19 @@ fn assignments() -> &'static Regex {
 fn private_keys() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----([\s\S]*?)-----END [A-Z ]*PRIVATE KEY-----")
-            .expect("pem pattern")
+        Regex::new(concat!(
+            r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----([\s\S]*?)",
+            r"-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
+        ))
+        .expect("pem pattern")
+    })
+}
+
+/// The password in `scheme://user:password@host`; group 1 is the password.
+fn url_passwords() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s/?#:@]*:([^\s/?#@]+)@").expect("url pattern")
     })
 }
 
@@ -123,6 +135,11 @@ fn secret_spans(text: &str) -> Vec<Range<usize>> {
             if secret_value(v.as_str()) {
                 spans.push(v.range());
             }
+        }
+    }
+    for c in url_passwords().captures_iter(text) {
+        if let Some(v) = c.get(1) {
+            spans.push(v.range());
         }
     }
     for c in private_keys().captures_iter(text) {
@@ -243,6 +260,29 @@ mod tests {
         let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\nQyNTUxOQAAACD\n-----END OPENSSH PRIVATE KEY-----\n";
         let m = masked(pem).unwrap();
         assert_eq!(m, "-----BEGIN OPENSSH PRIVATE KEY-----\n****\n-----END OPENSSH PRIVATE KEY-----\n");
+    }
+
+    #[test]
+    fn hebrew_labels_and_addresses_with_a_password_are_masked() {
+        assert_eq!(masked("סיסמה: Tp8link2026").unwrap(), "סיסמה: T****6");
+        assert_eq!(masked("הסיסמה ל-wifi\nסיסמא=Tp8link2026").unwrap(), "הסיסמה ל-wifi\nסיסמא=T****6");
+        assert_eq!(masked("קוד גישה: 482913").unwrap(), "קוד גישה: 4****3");
+        assert_eq!(masked("שכחתי סיסמה, תאפס לי בבקשה"), None, "prose");
+        assert_eq!(
+            masked("psql postgres://dan:Zx81kk20@db.local:5432/app").unwrap(),
+            "psql postgres://dan:Z****0@db.local:5432/app"
+        );
+        assert_eq!(masked("see https://host.local:8080/a@b"), None, "a port, not a password");
+    }
+
+    #[test]
+    fn a_pgp_private_key_block_is_hidden_and_a_public_one_is_not() {
+        let block = |kind: &str| {
+            format!("-----BEGIN PGP {kind} KEY BLOCK-----\n\nlQOYBGa\n=x1\n-----END PGP {kind} KEY BLOCK-----")
+        };
+        let m = masked(&block("PRIVATE")).unwrap();
+        assert!(m.contains(STARS) && !m.contains("lQOYBGa"), "{m}");
+        assert_eq!(masked(&block("PUBLIC")), None);
     }
 
     #[test]
