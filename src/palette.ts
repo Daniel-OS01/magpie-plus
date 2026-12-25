@@ -10,3 +10,42 @@ export function shortcutKey(e: KeyPress): string {
   if (!(e.ctrlKey || e.metaKey) || e.altKey || LATIN.test(e.key)) return e.key;
   return /^Key([A-Z])$/.exec(e.code)?.[1].toLowerCase() ?? e.key;
 }
+
+/// Names the global-hotkey crate accepts for the punctuation keys.
+const PUNCTUATION: Record<string, string> = {
+  Backquote: "`",
+  Backslash: "\\",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Comma: ",",
+  Equal: "=",
+  Minus: "-",
+  Period: ".",
+  Quote: "'",
+  Semicolon: ";",
+  Slash: "/",
+};
+
+/// Where the Hebrew layout types ASCII punctuation on another key's place.
+const HEBREW: Record<string, string> = {
+  KeyQ: "/",
+  KeyW: "'",
+  Quote: ",",
+  Slash: ".",
+  Backquote: ";",
+};
+
+/// The key's name in a recorded global shortcut, one the backend can
+/// register: the physical key wherever the character is not ("ש", "!").
+export function recordedKey(e: KeyPress): string {
+  if (LATIN.test(e.key)) return e.key.toUpperCase();
+  if (e.key === " ") return "Space";
+  if (e.key.length === 1 && /^Numpad(\d|Add|Decimal|Divide|Multiply|Subtract)$/.test(e.code)) return e.code;
+  const digit = /^Digit(\d)$/.exec(e.code);
+  if (digit) return digit[1];
+  // punctuation of another Latin layout (Dvorak: W types ",") stays as typed
+  const ascii = /^[!-~]$/.test(e.key) && HEBREW[e.code] !== e.key;
+  const letter = /^Key([A-Z])$/.exec(e.code);
+  if (letter) return ascii ? e.key : letter[1];
+  return ascii && !e.shiftKey ? e.key : PUNCTUATION[e.code] ?? e.key;
+}

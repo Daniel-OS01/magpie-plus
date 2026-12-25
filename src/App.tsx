@@ -1,5 +1,5 @@
 import { runConfirmedAction } from "./confirmed-action";
-import { shortcutKey } from "./palette";
+import { recordedKey, shortcutKey } from "./palette";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
@@ -7699,8 +7699,7 @@ function chordFromEvent(e: React.KeyboardEvent): {
   if (e.altKey) parts.push("Alt");
   if (e.shiftKey) parts.push("Shift");
   if (e.metaKey) parts.push("Super");
-  let key = e.key.length === 1 ? e.key.toUpperCase() : e.key;
-  if (e.key === " ") key = "Space";
+  const key = recordedKey(e);
   const strongModifier = e.ctrlKey || e.altKey || e.metaKey;
   if (!strongModifier && !/^F([1-9]|1[0-9]|2[0-4])$/.test(key)) {
     return { error: "use Ctrl/Alt/Win plus a key, or an F-key" };
