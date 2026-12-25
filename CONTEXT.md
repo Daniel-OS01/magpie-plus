@@ -6,3 +6,23 @@
 - **Prefix-stripped form** removes up to two leading Hebrew prefix letters and leaves at least three letters. This heuristic is bounded and does not model Hebrew morphology.
 
 See [the engine decision and Windows build instructions](docs/adr/0001-hebrew-ocr-engines.md).
+
+## הפצת Windows
+
+**תוצר CI** — מתקין או ZIP והרשומות הנלוות שנוצרו בהרצה מסוימת, לרבות לצורך פיילוט.
+
+**Draft** — רשומת GitHub Release והנכסים שהוצמדו לה לפני פרסום.
+
+**פיילוט מוגבל** — בדיקת מועמד Windows אצל קהל תחום באמצעות תוצרי CI.
+
+**Portable ZIP** — הפצת Windows להפעלה ללא מתקין, המשתמשת בפרופיל הרגיל של Magpie Plus.
+
+## חיפוש מקומי
+
+**פרופיל Magpie Plus** — המצב המקומי של מופע הפורק, לרבות האינדקס, ההעדפות והמודלים.
+
+**אינדקס פעיל** — הטקסט, המטמון הנגזר, הווקטורים ותורי העיבוד שמהם המופע הפעיל יכול לספק תוצאות.
+
+**מרחב וקטורים** — קבוצת וקטורים תואמת לפי זהות המודל, הרוויזיה והעיבוד שלו.
+
+**שחזור שדרוג** — חזרה לבינארי הקודם ולעותק עקבי של הפרופיל מלפני השדרוג.
