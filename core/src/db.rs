@@ -1612,7 +1612,7 @@ mod tests {
         let opens: Vec<_> = [Some("1"), None]
             .into_iter()
             .map(|version| {
-                let path = dir.join(format!("{version:?}.db"));
+                let path = dir.join(format!("v{}.db", version.unwrap_or("0")));
                 let first = open(&path).unwrap();
                 match version {
                     Some(v) => meta_set(&first, HEBREW_INDEX, v).unwrap(),
