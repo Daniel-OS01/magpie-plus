@@ -1,40 +1,84 @@
 //! Forms used by the local file keyword index. Source text is kept verbatim.
 
-fn is_letter(c: char) -> bool {
-    ('א'..='ת').contains(&c)
+/// The plain letters of a Hebrew character: final forms folded, and the
+/// presentation forms (U+FB1D to U+FB4F) some PDFs hold taken apart.
+fn base_letters(c: char) -> Option<&'static str> {
+    Some(match c {
+        'א' | '\u{fb21}' | '\u{fb2e}' | '\u{fb2f}' | '\u{fb30}' => "א",
+        'ב' | '\u{fb31}' | '\u{fb4c}' => "ב",
+        'ג' | '\u{fb32}' => "ג",
+        'ד' | '\u{fb22}' | '\u{fb33}' => "ד",
+        'ה' | '\u{fb23}' | '\u{fb34}' => "ה",
+        'ו' | '\u{fb35}' | '\u{fb4b}' => "ו",
+        'ז' | '\u{fb36}' => "ז",
+        'ח' => "ח",
+        'ט' | '\u{fb38}' => "ט",
+        'י' | '\u{fb1d}' | '\u{fb39}' => "י",
+        'כ' | 'ך' | '\u{fb24}' | '\u{fb3a}' | '\u{fb3b}' | '\u{fb4d}' => "כ",
+        'ל' | '\u{fb25}' | '\u{fb3c}' => "ל",
+        'מ' | 'ם' | '\u{fb26}' | '\u{fb3e}' => "מ",
+        'נ' | 'ן' | '\u{fb40}' => "נ",
+        'ס' | '\u{fb41}' => "ס",
+        'ע' | '\u{fb20}' => "ע",
+        'פ' | 'ף' | '\u{fb43}' | '\u{fb44}' | '\u{fb4e}' => "פ",
+        'צ' | 'ץ' | '\u{fb46}' => "צ",
+        'ק' | '\u{fb47}' => "ק",
+        'ר' | '\u{fb27}' | '\u{fb48}' => "ר",
+        'ש' | '\u{fb2a}' | '\u{fb2b}' | '\u{fb2c}' | '\u{fb2d}' | '\u{fb49}' => "ש",
+        'ת' | '\u{fb28}' | '\u{fb4a}' => "ת",
+        // The Yiddish digraphs: U+FB1F is U+05F2 with a point.
+        '\u{5f0}' => "וו",
+        '\u{5f1}' => "וי",
+        '\u{5f2}' | '\u{fb1f}' => "יי",
+        '\u{fb4f}' => "אל",
+        _ => return None,
+    })
+}
+
+pub(crate) fn is_letter(c: char) -> bool {
+    base_letters(c).is_some()
 }
 
 fn is_mark(c: char) -> bool {
     matches!(
         c,
         '\u{0591}'..='\u{05bd}' | '\u{05bf}' | '\u{05c1}'..='\u{05c2}'
-            | '\u{05c4}'..='\u{05c5}' | '\u{05c7}' | '׳' | '״' | '\'' | '"'
+            | '\u{05c4}'..='\u{05c5}' | '\u{05c7}' | '\u{fb1e}' | '׳' | '״' | '\'' | '"'
     )
 }
 
+/// Word processors type these for geresh and gershayim, and also around words.
+fn is_typographic_quote(c: char) -> bool {
+    matches!(c, '\u{2018}' | '\u{2019}' | '\u{201c}' | '\u{201d}' | '\u{201e}')
+}
+
+/// Whether the character at `at` stands between two Hebrew letters. Only there
+/// is a typographic quote part of the word, so don’t and ”word” split as before.
+fn inside_hebrew_word(text: &str, at: usize, c: char) -> bool {
+    text[at + c.len_utf8()..].starts_with(is_letter)
+        && text[..at].trim_end_matches(is_mark).ends_with(is_letter)
+}
+
 fn tokens(text: &str) -> impl Iterator<Item = &str> {
-    text
-        .split(|c: char| !c.is_alphanumeric() && !is_mark(c))
+    let mut start = 0;
+    text.char_indices()
+        .filter(|&(at, c)| {
+            !c.is_alphanumeric()
+                && !is_mark(c)
+                && !(is_typographic_quote(c) && inside_hebrew_word(text, at, c))
+        })
+        .map(|(at, c)| (at, at + c.len_utf8()))
+        .chain(std::iter::once((text.len(), text.len())))
+        .map(move |(end, next)| &text[std::mem::replace(&mut start, next)..end])
         .filter(|word| !word.is_empty())
 }
 
 fn normalize_token(word: &str) -> Option<String> {
-    if !word.chars().any(is_letter) || !word.chars().all(|c| is_letter(c) || is_mark(c)) {
+    let in_word = |c| is_letter(c) || is_mark(c) || is_typographic_quote(c);
+    if !word.chars().any(is_letter) || !word.chars().all(in_word) {
         return None;
     }
-    Some(
-        word.chars()
-            .filter(|&c| is_letter(c))
-            .map(|c| match c {
-                'ך' => 'כ',
-                'ם' => 'מ',
-                'ן' => 'נ',
-                'ף' => 'פ',
-                'ץ' => 'צ',
-                _ => c,
-            })
-            .collect(),
-    )
+    Some(word.chars().filter_map(base_letters).collect())
 }
 
 fn strip_prefixes(word: &str) -> impl Iterator<Item = &str> {
@@ -172,5 +216,49 @@ mod tests {
         );
         assert_eq!(index_terms("ובבית"), "wובבית pבבית pבית ");
         assert_eq!(index_terms("קובץ42 report"), "");
+    }
+    #[test]
+    fn typographic_quotes_join_only_hebrew_letters() {
+        for (text, terms) in [
+            ("צה”ל", "wצהל "),
+            ("צה“ל", "wצהל "),
+            ("צה„ל", "wצהל "),
+            ("ג’ירפה", "wגירפה "),
+            ("ג‘ירפה", "wגירפה "),
+            ("צַהַ”ל", "wצהל "),
+            ("”שלום”", "wשלומ pלומ "),
+            ("„שלום“ ‘שלום’", "wשלומ pלומ wשלומ pלומ "),
+            ("“בית ספר”", "wבית wספר "),
+            ("רח’ שלום”, “בית”", "wרח wשלומ pלומ wבית "),
+            ("שלום”world", "wשלומ pלומ "),
+            ("don’t “quoted” ‘it’", ""),
+        ] {
+            assert_eq!(index_terms(text), terms, "{text}");
+        }
+        let words = |text| tokens(text).collect::<Vec<_>>();
+        assert_eq!(words("don’t “quoted” rock’n’roll"), ["don", "t", "quoted", "rock", "n", "roll"]);
+        assert_eq!(words("’”"), [""; 0]);
+    }
+
+    #[test]
+    fn presentation_forms_index_as_their_base_letters() {
+        // NFKD of every assigned letter in the block, points removed.
+        for (form, plain) in [
+            ('\u{fb1d}', "י"), ('\u{fb1f}', "יי"), ('\u{fb20}', "ע"), ('\u{fb21}', "א"), ('\u{fb22}', "ד"),
+            ('\u{fb23}', "ה"), ('\u{fb24}', "כ"), ('\u{fb25}', "ל"), ('\u{fb26}', "ם"), ('\u{fb27}', "ר"),
+            ('\u{fb28}', "ת"), ('\u{fb2a}', "ש"), ('\u{fb2b}', "ש"), ('\u{fb2c}', "ש"), ('\u{fb2d}', "ש"),
+            ('\u{fb2e}', "א"), ('\u{fb2f}', "א"), ('\u{fb30}', "א"), ('\u{fb31}', "ב"), ('\u{fb32}', "ג"),
+            ('\u{fb33}', "ד"), ('\u{fb34}', "ה"), ('\u{fb35}', "ו"), ('\u{fb36}', "ז"), ('\u{fb38}', "ט"),
+            ('\u{fb39}', "י"), ('\u{fb3a}', "ך"), ('\u{fb3b}', "כ"), ('\u{fb3c}', "ל"), ('\u{fb3e}', "מ"),
+            ('\u{fb40}', "נ"), ('\u{fb41}', "ס"), ('\u{fb43}', "ף"), ('\u{fb44}', "פ"), ('\u{fb46}', "צ"),
+            ('\u{fb47}', "ק"), ('\u{fb48}', "ר"), ('\u{fb49}', "ש"), ('\u{fb4a}', "ת"), ('\u{fb4b}', "ו"),
+            ('\u{fb4c}', "ב"), ('\u{fb4d}', "כ"), ('\u{fb4e}', "פ"), ('\u{fb4f}', "אל"),
+        ] {
+            assert_eq!(index_terms(&form.to_string()), index_terms(plain), "{form:?}");
+        }
+        assert_eq!(index_terms("\u{fb2a}לום"), "wשלומ pלומ ");
+        assert_eq!(index_terms("\u{fb4f}והים"), "wאלוהימ ");
+        assert_eq!(index_terms("ב\u{fb1e}ית"), "wבית ", "a mark");
+        assert_eq!(index_terms("בית\u{fb29}ספר"), "wבית wספר ", "a plus sign");
     }
 }

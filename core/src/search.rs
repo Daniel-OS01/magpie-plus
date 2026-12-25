@@ -655,7 +655,7 @@ pub fn search_files_ranked(
         LocalScope::Folders => hits.clear(),
     }
     hits.truncate(limit);
-    let hebrew_query = query.chars().any(|c| ('א'..='ת').contains(&c));
+    let hebrew_query = query.chars().any(crate::hebrew::is_letter);
     for h in &mut hits {
         if let Some(snippet) = snippets.get(&h.id) {
             if hebrew_query && !snippet.is_empty() {
@@ -1111,6 +1111,18 @@ mod tests {
         let hits = search_files(&conn, &store, "בית", Some(&[1.0]), None, LocalScope::All, 1)
             .unwrap();
         assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn a_query_of_presentation_forms_marks_the_plain_word() {
+        let conn = crate::db::open_in_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders(path) VALUES ('/p');
+             INSERT INTO files(folder_id, path, name, size, mtime, content) VALUES (1, '/p/a', 'a', 1, 1, 'אל תלך');",
+        )
+        .unwrap();
+        let hits = search_files(&conn, &VectorStore::empty(), "\u{fb4f}", None, None, LocalScope::All, 1).unwrap();
+        assert_eq!(hits[0].snippet.as_deref(), Some("\u{1}אל\u{2} תלך"));
     }
 
     #[test]
