@@ -353,6 +353,18 @@ impl Drop for Snapshot {
     }
 }
 
+/// Why a store could not be read, fit for the log: SQLite's own message can
+/// name the file, so only the kind of failure is kept.
+pub(crate) fn failure_kind(e: &anyhow::Error) -> String {
+    if let Some(io) = e.downcast_ref::<std::io::Error>() {
+        return format!("{:?}, os error {:?}", io.kind(), io.raw_os_error());
+    }
+    if let Some(db) = e.downcast_ref::<rusqlite::Error>() {
+        return format!("database error {:?}", db.sqlite_error_code());
+    }
+    "malformed file".into()
+}
+
 fn sidecar(db: &Path, suffix: &str) -> PathBuf {
     let mut s = db.as_os_str().to_owned();
     s.push(suffix);

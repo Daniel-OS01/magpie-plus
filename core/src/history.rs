@@ -177,37 +177,65 @@ fn merge_profiles(raw: Vec<RawHistory>) -> Vec<RawHistory> {
 
 /// Read every discovered history store and mirror the top pages into the index.
 pub fn sync_history(conn: &Connection) -> Result<HistoryReport> {
+    sync_profiles(conn, &crate::browsers::profiles())
+}
+
+fn sync_profiles(conn: &Connection, profiles: &[crate::browsers::Profile]) -> Result<HistoryReport> {
     let mut raw = Vec::new();
+    // rows carry only the browser name, so one unreadable profile keeps
+    // every row of its browser until a read succeeds
+    let mut unread: Vec<&str> = Vec::new();
     let mut report = HistoryReport::default();
     use crate::browsers::Engine;
-    for profile in crate::browsers::profiles() {
+    for profile in profiles {
         let (browser, path) = (profile.browser.clone(), profile.history_file());
         if !path.is_file() {
             continue;
         }
-        let before = raw.len();
+        let mut rows = Vec::new();
         let res = match profile.engine {
-            Engine::Gecko => parse_firefox(&browser, &path, &mut raw),
-            Engine::Chromium => parse_chromium(&browser, &path, &mut raw),
+            Engine::Gecko => parse_firefox(&browser, &path, &mut rows),
+            Engine::Chromium => parse_chromium(&browser, &path, &mut rows),
         };
-        if res.is_ok() && raw.len() > before && !report.browsers.contains(&browser) {
+        if let Err(e) = res {
+            let kind = crate::browsers::failure_kind(&e);
+            log::warn!("history of a {browser} profile not read, keeping the indexed ones: {kind}");
+            unread.push(&profile.browser);
+            continue; // rows read before the failure are not the whole profile
+        }
+        if !rows.is_empty() && !report.browsers.contains(&browser) {
             report.browsers.push(browser);
         }
+        raw.append(&mut rows);
     }
 
     let raw = merge_profiles(raw);
     let tx = crate::db::write_tx(conn)?;
     let mut seen = Vec::new();
-    for h in &raw {
-        tx.execute(
-            "INSERT INTO history(url, title, browser, visit_count, last_visit, first_visit, description)
+    const INSERT: &str = "INSERT INTO history(url, title, browser, visit_count, last_visit, first_visit, description)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(browser, url) DO UPDATE SET
+             ON CONFLICT(browser, url) DO UPDATE SET";
+    let replace = format!(
+        "{INSERT}
                 title = excluded.title,
                 visit_count = excluded.visit_count,
                 last_visit = excluded.last_visit,
                 first_visit = excluded.first_visit,
-                description = excluded.description",
+                description = excluded.description"
+    );
+    // the stored row may include visits from the profile that was not read
+    let extend = format!(
+        "{INSERT}
+                title = CASE WHEN IFNULL(excluded.last_visit, 0) > IFNULL(last_visit, 0)
+                             THEN excluded.title ELSE title END,
+                visit_count = MAX(visit_count, excluded.visit_count),
+                last_visit = MAX(IFNULL(last_visit, excluded.last_visit), IFNULL(excluded.last_visit, last_visit)),
+                first_visit = MIN(IFNULL(first_visit, excluded.first_visit), IFNULL(excluded.first_visit, first_visit)),
+                description = IFNULL(description, excluded.description)"
+    );
+    for h in &raw {
+        tx.execute(
+            if unread.contains(&h.browser.as_str()) { &extend } else { &replace },
             params![h.url, h.title, h.browser, h.visit_count, h.last_visit, h.first_visit, h.description],
         )?;
         let id: i64 = tx.query_row(
@@ -223,6 +251,9 @@ pub fn sync_history(conn: &Connection) -> Result<HistoryReport> {
         let mut stmt = tx.prepare("INSERT OR IGNORE INTO keep_hist(id) VALUES (?1)")?;
         for id in &seen {
             stmt.execute([id])?;
+        }
+        for browser in &unread {
+            tx.execute("INSERT OR IGNORE INTO keep_hist(id) SELECT id FROM history WHERE browser = ?1", [browser])?;
         }
     }
     report.removed =
@@ -526,5 +557,58 @@ mod tests {
         let got = history_by_ids(&conn, &hits, &Default::default()).unwrap();
         assert_eq!(got[0].visit_count, 42);
         assert_eq!(history_count(&conn).unwrap(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_profile_keeps_its_rows() {
+        use crate::browsers::{Engine, Profile};
+        let root = std::env::temp_dir().join(format!("magpie-hist-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let profile = |browser: &str, name: &str| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            Profile { browser: browser.into(), dir, engine: Engine::Chromium }
+        };
+        // `last_visit_time` is typeless, so a text value makes a row fail mid-read
+        let write = |p: &Profile, rows: &str| {
+            let _ = std::fs::remove_file(p.history_file());
+            let db = Connection::open(p.history_file()).unwrap();
+            db.execute_batch("CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time)")
+                .unwrap();
+            if !rows.is_empty() {
+                db.execute_batch(&format!("INSERT INTO urls(url, title, visit_count, last_visit_time) VALUES {rows}")).unwrap();
+            }
+        };
+        let conn = crate::db::open_in_memory().unwrap();
+        let rows = || -> Vec<(String, i64)> {
+            let mut stmt = conn.prepare("SELECT url, visit_count FROM history ORDER BY url").unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let row = |url: &str, visits: i64| (url.to_string(), visits);
+        let all = [profile("chrome", "one"), profile("chrome", "two"), profile("edge", "edge")];
+        write(&all[0], "('https://a.example', 'A', 5, 0), ('https://both.example', 'Both', 4, 0)");
+        write(&all[1], "('https://both.example', 'Both', 3, 0)");
+        write(&all[2], "('https://c.example', 'C', 1, 0)");
+        sync_profiles(&conn, &all).unwrap();
+        let full = [row("https://a.example", 5), row("https://both.example", 7)];
+        assert_eq!(rows(), [&full[..], &[row("https://c.example", 1)]].concat());
+
+        // the other browser is still mirrored while one chrome profile fails
+        write(&all[2], "");
+        std::fs::write(all[0].history_file(), "not a database, only text that fills the header").unwrap();
+        sync_profiles(&conn, &all).unwrap();
+        assert_eq!(rows(), full, "rows and merged visits stay");
+        // a read that fails after its first row
+        write(&all[0], "('https://new.example', 'New', 9, 0), ('https://a.example', 'A', 5, 'bad')");
+        sync_profiles(&conn, &all).unwrap();
+        assert_eq!(rows(), full, "a partial read changes nothing");
+
+        write(&all[0], "");
+        sync_profiles(&conn, &all).unwrap();
+        assert_eq!(rows(), [row("https://both.example", 3)], "a valid empty file prunes");
+        sync_profiles(&conn, &all[..1]).unwrap();
+        assert!(rows().is_empty(), "a removed profile prunes");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
