@@ -1110,12 +1110,13 @@ pub fn fts_search(conn: &Connection, query: &str, limit: usize) -> Result<Vec<i6
 /// A quote inside a word becomes a break, as unicode61 indexed it, so `צה"ל`
 /// is the phrase `צה ל`. Punctuation standing alone yields no FTS term and
 /// would make the whole AND match nothing, so it is dropped beside real words.
+/// A NUL would end the MATCH string early, so it is a break as well.
 pub fn build_fts_query(input: &str) -> String {
     let has_term = |s: &str| s.chars().any(char::is_alphanumeric);
     let any_term = has_term(input);
     input
         .split_whitespace()
-        .map(|tok| tok.replace('"', " ").trim().to_string())
+        .map(|tok| tok.replace(['"', '\0'], " ").trim().to_string())
         .filter(|tok| !tok.is_empty() && (!any_term || has_term(tok)))
         .map(|tok| format!("\"{tok}\"*"))
         .collect::<Vec<_>>()
@@ -1794,6 +1795,7 @@ mod tests {
         let conn = open_in_memory().unwrap();
         upsert_repo(&conn, &sample(1, "a/b", "c")).unwrap();
         assert!(fts_search(&conn, "AND OR ( ) *", 5).is_ok());
+        assert!(fts_search(&conn, "a\0b \0", 5).is_ok());
     }
 
     #[test]
