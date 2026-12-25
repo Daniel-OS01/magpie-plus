@@ -1,5 +1,5 @@
 import { runConfirmedAction } from "./confirmed-action";
-import { recordedKey, sendClipText, shortcutKey, tabIndex } from "./palette";
+import { deleteInTurn, recordedKey, scriptResult, searchByImage, sendClipText, shortcutKey, tabIndex, withoutClips } from "./palette";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
@@ -1334,6 +1334,10 @@ export default function App() {
   const [summons, setSummons] = useState(0);
   // set by the first hide or summon, after which the startup read is stale
   const paletteEventSeen = useRef(false);
+  // goes up when the user changes the query, tab or scope, or the palette is
+  // put away. Not searchSeqRef: a background refresh of the same list moves
+  // that too, and would cost a running script its output
+  const viewRef = useRef(0);
   // the note `note …` just kept and the file it went to, shown on its row
   // until the palette goes (saveNote); the timer that puts it away
   const [noteSaved, setNoteSaved] = useState<{ text: string; path: string } | null>(null);
@@ -1352,6 +1356,7 @@ export default function App() {
   // narrowing is never seen.
   const onPaletteHidden = useCallback(() => {
     paletteEventSeen.current = true;
+    ++viewRef.current;
     setPaletteShown(false);
     setPreviewOpen(false);
     setWsNaming(null); // an unnamed new workspace is dropped with the palette
@@ -1539,6 +1544,8 @@ export default function App() {
   const needsTokenRef = useRef(false);
   const imageQueryRef = useRef<ImageQuery | null>(null);
   imageQueryRef.current = imageQuery;
+  // the image whose results are on screen
+  const imageShownRef = useRef<ImageQuery | null>(null);
   const showSettingsRef = useRef(showSettings);
   showSettingsRef.current = showSettings;
 
@@ -2182,24 +2189,34 @@ export default function App() {
 
   // live search, debounced; an active image query searches by similarity instead
   useEffect(() => {
+    ++viewRef.current;
     ++searchSeqRef.current;
     setBinCompleted(null);
     setBinNoAccess(false);
     if (imageQuery) {
       const seq = ++searchSeqRef.current;
-      invoke<Hit[]>("search_by_image", {
-        path: imageQuery.path ?? null,
-        bytesB64: imageQuery.bytesB64 ?? null,
-      })
-        .then((hits) => {
-          if (seq !== searchSeqRef.current || imageQueryRef.current !== imageQuery) return;
+      void searchByImage({
+        search: () =>
+          invoke<Hit[]>("search_by_image", {
+            path: imageQuery.path ?? null,
+            bytesB64: imageQuery.bytesB64 ?? null,
+          }),
+        // another tab asks for the same image again: its rows can stay
+        again: imageShownRef.current === imageQuery,
+        live: () => seq === searchSeqRef.current && imageQueryRef.current === imageQuery,
+        clear: () => {
+          setResults([]);
+          setSelected(0);
+          setSelAnchor(null);
+        },
+        show: (hits) => {
+          imageShownRef.current = imageQuery;
           setResults(localScope === "images" ? hits.filter((h) => h.kind === "file") : hits);
           setSelected(0);
           setLastError(null);
-        })
-        .catch((e) => {
-          if (seq === searchSeqRef.current && imageQueryRef.current === imageQuery) setLastError(String(e));
-        });
+        },
+        fail: (e) => setLastError(String(e)),
+      });
       return;
     }
     followKeyRef.current = null;
@@ -2912,18 +2929,22 @@ export default function App() {
         setNotice(tf("Running {title}…", { title: hit.title }));
       }
       const lastLine = (s: string) => s.trim().split("\n").filter((l) => l.trim()).pop() ?? "";
+      const view = viewRef.current;
       try {
         const out = await invoke<ScriptOutput>("run_script", { path: hit.path, given: hit.given });
         setNotice(null);
-        if (!out.ok && hit.mode !== "fullOutput") {
+        const as = scriptResult(hit.mode, out.ok, view === viewRef.current);
+        if (as === "error") {
           const why = out.timed_out
             ? t("Stopped after a minute")
             : tf("Exited with code {code}", { code: String(out.code ?? "?") });
           const said = lastLine(out.stderr) || lastLine(out.stdout);
           setLastError(`${hit.title}: ${why}${said ? ` · ${said}` : ""}`);
-        } else if (hit.mode === "compact") {
+        } else if (as === "line") {
           setNotice(lastLine(out.stdout) || t("Done"));
-        } else if (hit.mode === "fullOutput") {
+        } else if (as === "done") {
+          setNotice(`${hit.title}: ${t("Done")}`);
+        } else if (as === "output") {
           setScriptOut({ title: hit.title, out });
           setResults([]);
         }
@@ -3691,20 +3712,29 @@ export default function App() {
   const selLo = selAnchor == null ? selected : Math.min(selAnchor, selected);
   const selHi = selAnchor == null ? selected : Math.max(selAnchor, selected);
 
+  // clips whose delete has not come back: pressing again must not send it twice
+  const deletingClipsRef = useRef(new Set<number>());
   const deleteSelectedClips = useCallback(async () => {
-    const range = results.slice(selLo, selHi + 1).filter((r) => r.kind === "clip");
-    if (range.length === 0) return;
-    try {
-      for (const r of range) {
-        await invoke("delete_clip", { clipId: r.id });
-      }
-      setResults((rs) => rs.filter((_, i) => i < selLo || i > selHi));
-      setSelected(Math.max(0, Math.min(selLo, results.length - range.length - 1)));
+    const ids = results
+      .slice(selLo, selHi + 1)
+      .filter((r) => r.kind === "clip")
+      .map((r) => r.id)
+      .filter((id) => !deletingClipsRef.current.has(id));
+    if (ids.length === 0) return;
+    ids.forEach((id) => deletingClipsRef.current.add(id));
+    const { gone, error } = await deleteInTurn(ids, (id) => invoke("delete_clip", { clipId: id }));
+    ids.forEach((id) => deletingClipsRef.current.delete(id));
+    // the list may have changed since: go by id, not by position
+    const rows = resultsRef.current;
+    const left = withoutClips(rows, gone);
+    setResults((rs) => withoutClips(rs, gone));
+    if (left.length < rows.length) {
+      // the selected row stays selected; one that went hands over to the next
+      setSelected((s) => Math.max(0, Math.min(withoutClips(rows.slice(0, s), gone).length, left.length - 1)));
       setSelAnchor(null);
-      refreshStatus();
-    } catch (e) {
-      setLastError(String(e));
     }
+    if (error === null) refreshStatus();
+    else setLastError(String(error));
   }, [results, selLo, selHi, refreshStatus]);
 
   const onKeyDown = useCallback(
@@ -5809,7 +5839,7 @@ export default function App() {
                               <span className="place-main">
                                 <span className="place-name">{t(PLACE_LABELS[p.kind] ?? p.kind)}</span>
                                 <span className="folder-path" title={p.path}>
-                                  {p.path}
+                                  <bdi dir="ltr">{p.path}</bdi>
                                 </span>
                               </span>
                               <span className="place-note">
@@ -5855,7 +5885,7 @@ export default function App() {
                         {folders.map((f) => (
                           <div key={f.id} className="folder-row">
                             <span className="folder-path" title={f.path}>
-                              {f.path}
+                              <bdi dir="ltr">{f.path}</bdi>
                             </span>
                             {f.unreachable && (
                               <span
@@ -5914,7 +5944,7 @@ export default function App() {
                       <div className="folder-list">
                         {pinnedFolders.map((p, i) => (
                           <div key={p} className="folder-row pin-row">
-                            <span className="folder-path mono-wrap">{p}</span>
+                            <span className="folder-path mono-wrap"><bdi dir="ltr">{p}</bdi></span>
                             <button
                               className="folder-remove"
                               title={t("Move up")}
@@ -6534,7 +6564,7 @@ export default function App() {
                         {(status?.app_folders ?? []).map((p) => (
                           <div key={p} className="folder-row">
                             <span className="folder-path" title={p}>
-                              {p}
+                              <bdi dir="ltr">{p}</bdi>
                             </span>
                             <button
                               className="folder-remove"
@@ -8160,7 +8190,7 @@ export function PreviewPane({
                       {relTimeUnix(f.mtime) && <span className="pv-meta"> · {relTimeUnix(f.mtime)}</span>}
                     </span>
                     <span className="pv-meta pv-ws-target" title={f.path}>
-                      {f.path}
+                      <bdi dir="ltr">{f.path}</bdi>
                     </span>
                   </li>
                 ))}
@@ -8185,7 +8215,7 @@ export function PreviewPane({
               <li key={`${it.kind}-${it.target}`}>
                 <span className="pv-ws-title">{it.title}</span>
                 <span className="pv-meta pv-ws-target" title={it.target}>
-                  {it.target}
+                  <bdi dir="ltr">{it.target}</bdi>
                 </span>
               </li>
             ))}
