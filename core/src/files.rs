@@ -100,7 +100,7 @@ const FILE_THUMB_REVISION: i64 = 1;
 /// Office formats: zip archives whose XML parts we strip to plain text.
 const OFFICE_EXTS: &[&str] = &["docx", "xlsx", "pptx"];
 
-const TEXT_EXTS: &[&str] = &[
+pub(crate) const TEXT_EXTS: &[&str] = &[
     "md", "markdown", "txt", "rst", "org", "adoc", "tex", "csv", "tsv", "json", "yaml", "yml",
     "toml", "ini", "cfg", "conf", "xml", "html", "htm", "css", "scss", "less", "js", "mjs", "cjs",
     "ts", "jsx", "tsx", "rs", "py", "go", "java", "c", "cpp", "cc", "h", "hpp", "cs", "rb", "php",
@@ -911,7 +911,8 @@ fn extract_office_text(path: &Path, char_cap: usize) -> Option<String> {
             .replace("<w:br", "\n<w:br")
             .replace("<w:cr", "\n<w:cr")
             .replace("<a:br", "\n<a:br")
-            .replace("<w:tab", " <w:tab");
+            .replace("<w:tab", " <w:tab")
+            .replace("<w:ptab", " <w:ptab");
         out.push_str(&strip_xml_text(&xml));
         out.push('\n');
         if out.len() >= char_cap.saturating_mul(4) {
@@ -2680,11 +2681,11 @@ mod tests {
         let docx = dir.join("a.docx");
         let word = concat!(
             r#"<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>"#,
-            r#"<w:r><w:t>alpha</w:t><w:br/><w:t>beta</w:t><w:tab/><w:t>gamma</w:t>"#,
+            r#"<w:r><w:t>alpha</w:t><w:br/><w:t>beta</w:t><w:tab/><w:t>gamma</w:t><w:ptab w:alignment="right"/><w:t>delta</w:t>"#,
             r#"<w:br w:type="page"/><w:t>שלום</w:t><w:cr/><w:t>עולם</w:t></w:r></w:p>"#,
         );
         make_zip(&docx, &[("word/document.xml", word)]);
-        assert_eq!(extract_office_text(&docx, CONTENT_CHAR_CAP).as_deref(), Some("alpha\nbeta gamma\nשלום\nעולם"));
+        assert_eq!(extract_office_text(&docx, CONTENT_CHAR_CAP).as_deref(), Some("alpha\nbeta gamma delta\nשלום\nעולם"));
 
         let pptx = dir.join("a.pptx");
         let slide = r#"<a:p><a:r><a:t>one</a:t></a:r><a:br/><a:r><a:t>two</a:t></a:r><a:br><a:rPr/></a:br><a:r><a:t>three</a:t></a:r></a:p>"#;

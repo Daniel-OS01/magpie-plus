@@ -447,6 +447,19 @@ fn migrate_steps(conn: &Connection) -> Result<()> {
         conn.execute("UPDATE files SET mtime = -1 WHERE lower(ext) = 'zip' AND content IS NULL", [])?;
         meta_set(conn, "zip_listing", "1")?;
     }
+    // the same once for documents indexed before line breaks and tabs parted
+    // their words, and for text files that had no text: UTF-16 was not read
+    if meta_get(conn, "document_text")?.as_deref() != Some("1") {
+        let exts = crate::files::TEXT_EXTS.iter().map(|e| format!("'{e}'")).collect::<Vec<_>>().join(",");
+        conn.execute(
+            &format!(
+                "UPDATE files SET mtime = -1 WHERE lower(ext) IN ('docx', 'pptx')
+                 OR (content IS NULL AND lower(ext) IN ({exts}))"
+            ),
+            [],
+        )?;
+        meta_set(conn, "document_text", "1")?;
+    }
     conn.execute_batch(
         r#"
         -- SigLIP vectors for image clips (text clips stay in clip_vecs/e5)
@@ -1449,6 +1462,31 @@ mod tests {
         migrate(&conn).unwrap();
         let a: i64 = conn.query_row("SELECT mtime FROM files WHERE path = '/w/a.zip'", [], |r| r.get(0)).unwrap();
         assert_eq!(a, 200);
+    }
+
+    #[test]
+    fn documents_indexed_before_their_text_was_read_right_are_walked_again_once() {
+        let conn = open_in_memory().unwrap();
+        conn.execute("INSERT INTO folders(id, path) VALUES (1, '/w')", []).unwrap();
+        for (ext, content) in [("docx", Some("ab")), ("PPTX", Some("ab")), ("txt", None), ("txt", Some("ab")), ("pdf", None), ("png", None)] {
+            conn.execute(
+                "INSERT INTO files(folder_id, path, name, ext, size, mtime, content)
+                 VALUES (1, (SELECT count(*) FROM files), 'n', ?1, 1, 100, ?2)",
+                rusqlite::params![ext, content],
+            )
+            .unwrap();
+        }
+        let mtimes = || -> Vec<i64> {
+            let mut stmt = conn.prepare("SELECT mtime FROM files ORDER BY id").unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        conn.execute("DELETE FROM meta WHERE key = 'document_text'", []).unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(mtimes(), [-1, -1, -1, 100, 100, 100]);
+        conn.execute("UPDATE files SET mtime = 200", []).unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(mtimes(), [200; 6], "once");
     }
 
     #[test]
