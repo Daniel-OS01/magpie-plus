@@ -1449,13 +1449,12 @@ pub fn run() {
                     resolve_selection_hotkey(get("hotkey_selection").as_deref()),
                 )
             };
-            if let Err(e) = register_hotkeys(app.handle(), &hotkey, selection.as_deref()) {
+            let errors = register_hotkeys(app.handle(), &hotkey, selection.as_deref());
+            if let Some(e) = errors.summon {
                 log::warn!("global shortcut {hotkey} unavailable: {e}");
-                // the selection chord may be the one that failed; keep the
-                // summon chord alive on its own rather than losing both
-                if selection.is_some() {
-                    let _ = register_hotkeys(app.handle(), &hotkey, None);
-                }
+            }
+            if let (Some(chord), Some(e)) = (&selection, errors.selection) {
+                log::warn!("selection shortcut {chord} unavailable: {e}");
             }
             // on a Wayland desktop the key is the desktop's to bind (#15):
             // through its own IPC where it has one; it runs tools, so not
