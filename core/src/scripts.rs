@@ -231,7 +231,7 @@ pub fn list(dir: &Path) -> Vec<Script> {
             let mut buf = vec![0u8; HEADER_BYTES];
             let n = std::fs::File::open(e.path()).ok()?.read(&mut buf).ok()?;
             buf.truncate(n);
-            parse(&e.path(), &decode_output(&buf))
+            parse(&e.path(), &decode_file(&buf))
         })
         .collect();
     out.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then_with(|| a.path.cmp(&b.path)));
@@ -329,39 +329,85 @@ pub struct Output {
     pub timed_out: bool,
 }
 
-/// What a script printed, or the script's own header, as text. UTF-8 when
-/// it is UTF-8 (a cut at a size cap may split the last character; that still
-/// counts). Otherwise, on Windows, the system code page: cmd and PowerShell
-/// print in it when their output goes to a pipe, and a .cmd file saved by
-/// Notepad on a Chinese system is GBK. Read as UTF-8, every Chinese
-/// character came out as "�".
+/// What a script printed, as text. cmd and PowerShell print in the console
+/// (OEM) code page when their output goes to a pipe.
 fn decode_output(b: &[u8]) -> String {
+    #[cfg(windows)]
+    let page = Some(unsafe { windows::Win32::Globalization::GetOEMCP() });
+    #[cfg(not(windows))]
+    let page = None;
+    decode(b, page)
+}
+
+/// A script's own text. Notepad saves a .cmd file in the ANSI code page,
+/// which is not the console's everywhere (Hebrew: 1255 and 862).
+fn decode_file(b: &[u8]) -> String {
+    #[cfg(windows)]
+    let page = Some(unsafe { windows::Win32::Globalization::GetACP() });
+    #[cfg(not(windows))]
+    let page = None;
+    decode(b, page)
+}
+
+/// UTF-8 when it is UTF-8 (a cut at a size cap may split the last character;
+/// that still counts). Otherwise the given code page: read as UTF-8, every
+/// Chinese or Hebrew character came out as "�".
+fn decode(b: &[u8], page: Option<u32>) -> String {
     match std::str::from_utf8(b) {
         Ok(s) => return s.to_string(),
         Err(e) if e.error_len().is_none() => return String::from_utf8_lossy(b).into_owned(),
         Err(_) => {}
     }
-    match console_encoding() {
-        Some(enc) => enc.decode(b).0.into_owned(),
-        None => String::from_utf8_lossy(b).into_owned(),
-    }
+    page.and_then(|cp| {
+        decode_dos(b, cp)
+            .or_else(|| encoding_for_code_page(cp).map(|enc| enc.decode(b).0.into_owned()))
+            .or_else(|| decode_by_system(b, cp))
+    })
+    .unwrap_or_else(|| String::from_utf8_lossy(b).into_owned())
 }
 
-/// The encoding behind the system's console (OEM) code page, for the ones
-/// encoding_rs knows.
-fn console_encoding() -> Option<&'static encoding_rs::Encoding> {
-    #[cfg(windows)]
-    {
-        let cp = unsafe { windows::Win32::Globalization::GetOEMCP() };
-        encoding_for_code_page(cp)
+/// Bytes 0x80 to 0xFF of the DOS code pages encoding_rs lacks. Generated with
+/// Python: bytes(range(128, 256)).decode("cp437"), and "cp850".
+const CP437_HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}";
+const CP850_HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑªº¿®¬½¼¡«»░▒▓│┤ÁÂÀ©╣║╗╝¢¥┐└┴┬├─┼ãÃ╚╔╩╦╠═╬¤ðÐÊËÈıÍÎÏ┘┌█▄¦Ì▀ÓßÔÒõÕµþÞÚÛÙýÝ¯´\u{ad}±‗¾¶§÷¸°¨·¹³²■\u{a0}";
+
+fn decode_dos(b: &[u8], cp: u32) -> Option<String> {
+    let high: Vec<char> = match cp {
+        437 | 862 => CP437_HIGH,
+        850 | 858 => CP850_HIGH,
+        _ => return None,
     }
-    #[cfg(not(windows))]
-    {
-        None
-    }
+    .chars()
+    .collect();
+    let read = |&c: &u8| match (cp, c) {
+        (_, 0..=0x7F) => char::from(c),
+        // 862 is 437 with the Hebrew letters, 858 is 850 with the euro sign
+        (862, 0x80..=0x9A) => char::from_u32(0x05D0 + u32::from(c - 0x80)).unwrap_or('\u{FFFD}'),
+        (858, 0xD5) => '€',
+        _ => high[usize::from(c - 0x80)],
+    };
+    Some(b.iter().map(read).collect())
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+/// Any other code page (852, 857, 874, ...): Windows converts it.
+#[cfg(windows)]
+fn decode_by_system(b: &[u8], cp: u32) -> Option<String> {
+    use windows::Win32::Globalization::{MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+    let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+    // SAFETY: slices carry their lengths; without a buffer it returns the size
+    let len = unsafe { MultiByteToWideChar(cp, flags, b, None) };
+    let mut wide = vec![0u16; usize::try_from(len).ok().filter(|&n| n > 0)?];
+    // SAFETY: as above
+    let len = unsafe { MultiByteToWideChar(cp, flags, b, Some(&mut wide)) };
+    (len > 0).then(|| String::from_utf16_lossy(&wide))
+}
+
+#[cfg(not(windows))]
+fn decode_by_system(_: &[u8], _: u32) -> Option<String> {
+    None
+}
+
+/// The code pages encoding_rs knows.
 fn encoding_for_code_page(cp: u32) -> Option<&'static encoding_rs::Encoding> {
     use encoding_rs as e;
     Some(match cp {
@@ -372,8 +418,8 @@ fn encoding_for_code_page(cp: u32) -> Option<&'static encoding_rs::Encoding> {
         866 => e::IBM866,
         1250 => e::WINDOWS_1250,
         1251 => e::WINDOWS_1251,
-        // the Western DOS pages differ from 1252 only in the box-drawing range
-        437 | 850 | 858 | 1252 => e::WINDOWS_1252,
+        1255 => e::WINDOWS_1255,
+        1252 => e::WINDOWS_1252,
         65001 => e::UTF_8,
         _ => return None,
     })
@@ -434,7 +480,7 @@ pub fn run(script: &Script, given: &[String], timeout: Duration) -> Result<Outpu
     let mut head = vec![0u8; HEADER_BYTES];
     let n = std::fs::File::open(path)?.read(&mut head)?;
     head.truncate(n);
-    let (program, pre) = runner_for(path, &decode_output(&head))
+    let (program, pre) = runner_for(path, &decode_file(&head))
         .ok_or_else(|| anyhow!("nothing on this computer runs {}", path.display()))?;
     for (i, a) in script.args.iter().enumerate() {
         if !a.optional && given.get(i).is_none_or(|g| g.trim().is_empty()) {
@@ -667,6 +713,38 @@ mod tests {
         if unsafe { windows::Win32::Globalization::GetOEMCP() } == 936 {
             assert_eq!(decode_output(&gbk), "你好 世界");
         }
+    }
+
+    #[test]
+    fn hebrew_and_western_code_pages_read_right() {
+        assert_eq!(decode(b"\x99\x8C\x85\x8D 1", Some(862)), "שלום 1");
+        assert_eq!(decode(b"\x80\x9A\x9B\xFF", Some(862)), "את¢\u{a0}", "437 past the letters");
+        assert_eq!(decode(b"\xF9\xEC\xE5\xED", Some(1255)), "שלום");
+        for cp in [437, 850, 858] {
+            assert_eq!(decode(b"caf\x82 \xCD", Some(cp)), "café ═");
+        }
+        assert_eq!(decode(b"\x9B\xD5", Some(437)), "¢╒");
+        assert_eq!(decode(b"\x9B\xD5", Some(850)), "øı");
+        assert_eq!(decode(b"\x9B\xD5", Some(858)), "ø€");
+        assert_eq!((CP437_HIGH.chars().count(), CP850_HIGH.chars().count()), (128, 128));
+        for cp in [862, 437, 1255, 936] {
+            assert_eq!(decode("שלום café 你好".as_bytes(), Some(cp)), "שלום café 你好", "UTF-8 stays UTF-8");
+        }
+        let (gbk, _, _) = encoding_rs::GBK.encode("你好 世界");
+        assert_eq!(decode(&gbk, Some(936)), "你好 世界");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_system_reads_code_pages_the_same() {
+        let high: Vec<u8> = (0x80..=0xFF).collect();
+        for cp in [437, 850, 862] {
+            assert_eq!(decode_by_system(&high, cp), decode_dos(&high, cp), "code page {cp}");
+        }
+        assert_eq!(decode_by_system(b"\xF9\xEC\xE5\xED", 1255).as_deref(), Some("שלום"));
+        // 852 is in neither table
+        assert_eq!(decode(b"\x9F", Some(852)), "č");
+        assert_eq!(decode_by_system(b"\x9F", 12345), None);
     }
 
     #[test]
