@@ -757,6 +757,17 @@ mod tests {
     }
 
     #[test]
+    fn clips_match_gershayim_and_ignore_lone_punctuation() {
+        let conn = crate::db::open_in_memory().unwrap();
+        record_clip(&conn, "דובר צה\"ל מסר", 100, DEFAULT_MAX_LEN).unwrap();
+        record_clip(&conn, "חיילי צה״ל הגיעו", 200, DEFAULT_MAX_LEN).unwrap();
+        let count = |query| clips_fts_search(&conn, query, 10).unwrap().len();
+        assert_eq!(count("צה\"ל"), 2, "typed ASCII quote finds both spellings");
+        assert_eq!(count("חיילי צה\"ל"), 1);
+        assert_eq!(count("דובר - מסר"), 1);
+    }
+
+    #[test]
     fn fts_and_retention() {
         let conn = crate::db::open_in_memory().unwrap();
         record_clip(&conn, "ffmpeg -i input.mp4 -c:v libx264 out.mp4", 1000, DEFAULT_MAX_LEN).unwrap();
