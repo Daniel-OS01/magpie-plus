@@ -78,6 +78,24 @@ export function withoutClips<T extends { kind: string; id?: string | number }>(r
   return rows.filter((r) => !(r.kind === "clip" && ids.includes(r.id as number)));
 }
 
+/// Deletes one after another up to the first failure. What went before it is
+/// gone all the same, so the caller hears of both.
+export async function deleteInTurn(
+  ids: number[],
+  del: (id: number) => Promise<unknown>,
+): Promise<{ gone: number[]; error: unknown }> {
+  const gone: number[] = [];
+  try {
+    for (const id of ids) {
+      await del(id);
+      gone.push(id);
+    }
+  } catch (e) {
+    return { gone, error: e ?? "failed" };
+  }
+  return { gone, error: null };
+}
+
 /// Runs an image search. Rows of an earlier query go before it is asked, so
 /// neither a slow answer nor a failure leaves them for Enter to open.
 export async function searchByImage<T>(o: {

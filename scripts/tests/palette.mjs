@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { recordedKey, scriptResult, searchByImage, sendClipText, shortcutKey, tabIndex, withoutClips } from "../../src/palette.ts";
+import { deleteInTurn, recordedKey, scriptResult, searchByImage, sendClipText, shortcutKey, tabIndex, withoutClips } from "../../src/palette.ts";
 
 const press = (key, code, ...mods) => ({
   key,
@@ -65,6 +65,12 @@ const rows = [{ kind: "clip", id: 1 }, { kind: "clip", id: 2 }, { kind: "file", 
 const once = withoutClips(rows, [1]);
 assert.deepEqual(once, rows.slice(1));
 assert.deepEqual(withoutClips(once, [1]), once);
+// A delete that fails half way still reports the clips that went before it.
+const failing = async (id) => {
+  if (id === 2) throw "locked";
+};
+assert.deepEqual(await deleteInTurn([1, 2, 3], failing), { gone: [1], error: "locked" });
+assert.deepEqual(await deleteInTurn([1, 3], failing), { gone: [1, 3], error: null });
 
 // A class that turns right to left for its ellipsis must isolate the path in
 // it, or a Hebrew folder lands on the wrong side and "/" at the far end.

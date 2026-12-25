@@ -1,5 +1,5 @@
 import { runConfirmedAction } from "./confirmed-action";
-import { recordedKey, scriptResult, searchByImage, sendClipText, shortcutKey, tabIndex, withoutClips } from "./palette";
+import { deleteInTurn, recordedKey, scriptResult, searchByImage, sendClipText, shortcutKey, tabIndex, withoutClips } from "./palette";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
@@ -3712,25 +3712,19 @@ export default function App() {
       .filter((id) => !deletingClipsRef.current.has(id));
     if (ids.length === 0) return;
     ids.forEach((id) => deletingClipsRef.current.add(id));
-    try {
-      for (const id of ids) {
-        await invoke("delete_clip", { clipId: id });
-      }
-      // the list may have changed since: go by id, not by position
-      const rows = resultsRef.current;
-      const left = withoutClips(rows, ids);
-      setResults((rs) => withoutClips(rs, ids));
-      if (left.length < rows.length) {
-        // the selected row stays selected; one that went hands over to the next
-        setSelected((s) => Math.max(0, Math.min(withoutClips(rows.slice(0, s), ids).length, left.length - 1)));
-        setSelAnchor(null);
-      }
-      refreshStatus();
-    } catch (e) {
-      setLastError(String(e));
-    } finally {
-      ids.forEach((id) => deletingClipsRef.current.delete(id));
+    const { gone, error } = await deleteInTurn(ids, (id) => invoke("delete_clip", { clipId: id }));
+    ids.forEach((id) => deletingClipsRef.current.delete(id));
+    // the list may have changed since: go by id, not by position
+    const rows = resultsRef.current;
+    const left = withoutClips(rows, gone);
+    setResults((rs) => withoutClips(rs, gone));
+    if (left.length < rows.length) {
+      // the selected row stays selected; one that went hands over to the next
+      setSelected((s) => Math.max(0, Math.min(withoutClips(rows.slice(0, s), gone).length, left.length - 1)));
+      setSelAnchor(null);
     }
+    if (error === null) refreshStatus();
+    else setLastError(String(error));
   }, [results, selLo, selHi, refreshStatus]);
 
   const onKeyDown = useCallback(
