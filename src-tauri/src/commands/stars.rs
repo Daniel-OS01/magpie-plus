@@ -85,15 +85,11 @@ pub(crate) async fn set_token(
 pub(crate) async fn disconnect_github(state: State<'_, AppState>) -> Result<(), String> {
     // hold the sync flag while forgetting: a sync that started in between
     // would have read the old token and written the stars back
-    if state.sync_running.swap(true, Ordering::SeqCst) {
+    let Some(running) = Running::take(&state.sync_running) else {
         return Err("sync is running; try again when it finishes".into());
-    }
-    let forgotten = {
-        let mut conn = state.db.lock().await;
-        db::forget_github(&mut conn).map_err(err_str)
     };
-    state.sync_running.store(false, Ordering::SeqCst);
-    forgotten?;
+    db::forget_github(&mut *state.db.lock().await).map_err(err_str)?;
+    drop(running);
     reload_store(&state.db_path, &state.store);
     log::info!("github disconnected");
     Ok(())

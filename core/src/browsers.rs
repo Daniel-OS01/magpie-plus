@@ -319,6 +319,10 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     pub fn of(src: &Path) -> Result<Self> {
+        Self::copied_with(src, |from, to| std::fs::copy(from, to))
+    }
+
+    fn copied_with(src: &Path, copy: impl Fn(&Path, &Path) -> std::io::Result<u64>) -> Result<Self> {
         static N: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "magpie-{}-{}-{}.sqlite",
@@ -327,16 +331,21 @@ impl Snapshot {
             src.file_name().and_then(|n| n.to_str()).unwrap_or("db")
         ));
         let snap = Snapshot { path };
-        std::fs::copy(src, &snap.path)?;
         let wal = sidecar(src, "-wal");
-        if wal.is_file() {
-            match std::fs::copy(&wal, sidecar(&snap.path, "-wal")) {
-                // the browser closed just now, and put it into the main file
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::copy(src, &snap.path)?,
-                // without it the copy is older, and what only the log has
-                // would count as deleted
-                copied => copied?,
-            };
+        let had_log = wal.is_file();
+        copy(src, &snap.path)?;
+        match copy(&wal, &sidecar(&snap.path, "-wal")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // the browser closed meanwhile, and put it into the main file
+                if had_log {
+                    copy(src, &snap.path)?;
+                }
+            }
+            // without it the copy is older, and what only the log has would
+            // count as deleted
+            copied => {
+                copied?;
+            }
         }
         Ok(snap)
     }
@@ -604,6 +613,24 @@ mod tests {
         }
         assert!(!path.exists() && !sidecar(&path, "-wal").exists() && !sidecar(&path, "-shm").exists(), "cleaned up");
         drop(live);
+    }
+
+    #[test]
+    fn a_browser_that_closes_during_the_copy_is_copied_again() {
+        let t = Tree::new("wal-gone");
+        let db = t.p("places.sqlite");
+        std::fs::write(&db, "without the log").unwrap();
+        std::fs::write(sidecar(&db, "-wal"), "log").unwrap();
+        let snap = Snapshot::copied_with(&db, |from, to| {
+            let copied = std::fs::copy(from, to);
+            // the first copy is just done when the browser closes
+            if std::fs::remove_file(sidecar(&db, "-wal")).is_ok() {
+                std::fs::write(&db, "with the log").unwrap();
+            }
+            copied
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&snap.path).unwrap(), "with the log");
     }
 
     #[cfg(any(windows, target_os = "linux"))]
