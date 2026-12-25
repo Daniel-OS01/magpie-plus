@@ -63,12 +63,17 @@ pub(crate) fn set_video_indexing(app: AppHandle, state: State<'_, AppState>, ena
     let conn = db::open(&state.db_path).map_err(err_str)?;
     db::meta_set(&conn, "video_indexing", if enabled { "1" } else { "0" }).map_err(err_str)?;
     drop(conn);
-    if enabled {
-        ensure_image_model(&app);
-        spawn_ffmpeg_check(app.clone());
-        spawn_video_index(app);
-    }
+    apply_video_indexing(&app, enabled);
     Ok(())
+}
+
+/// Switched on, videos are indexed now; a pass that finds it off does nothing.
+pub(crate) fn apply_video_indexing(app: &AppHandle, enabled: bool) {
+    if enabled {
+        ensure_image_model(app);
+        spawn_ffmpeg_check(app.clone());
+        spawn_video_index(app.clone());
+    }
 }
 
 /// Prune linked git worktrees whose main checkout is indexed (default on).

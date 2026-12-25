@@ -63,11 +63,16 @@ pub(crate) async fn set_clipboard_enabled(
         db::meta_set(&conn, "clipboard_enabled", if enabled { "1" } else { "0" })
             .map_err(err_str)?;
     }
-    state.clip_watch.store(enabled, Ordering::SeqCst);
-    if enabled {
-        spawn_clip_watcher(app);
-    }
+    apply_clipboard_enabled(&app, enabled);
     Ok(())
+}
+
+/// Start or stop the clipboard history now, as the stored switch says.
+pub(crate) fn apply_clipboard_enabled(app: &AppHandle, enabled: bool) {
+    app.state::<AppState>().clip_watch.store(enabled, Ordering::SeqCst);
+    if enabled {
+        spawn_clip_watcher(app.clone());
+    }
 }
 
 #[tauri::command]
