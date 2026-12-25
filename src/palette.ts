@@ -33,6 +33,8 @@ const HEBREW: Record<string, string> = {
   Quote: ",",
   Slash: ".",
   Backquote: ";",
+  BracketLeft: "]",
+  BracketRight: "[",
 };
 
 /// The key's name in a recorded global shortcut, one the backend can
