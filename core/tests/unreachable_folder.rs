@@ -260,3 +260,35 @@ fn upgrade_does_not_trust_an_empty_mountpoint() {
     assert!(db::meta_get(&conn, &key).unwrap().is_some());
     std::fs::remove_dir_all(base).unwrap();
 }
+
+/// The size cap only concerns text: images and videos keep their vectors,
+/// shots and OCR text when it changes.
+#[test]
+fn a_new_size_cap_keeps_image_and_video_results() {
+    let conn = db::open_in_memory().unwrap();
+    conn.execute_batch(
+        "INSERT INTO folders(id, path) VALUES (1, '/f');
+         INSERT INTO files(id, folder_id, path, name, ext, size, mtime, content, ocr_mtime) VALUES
+            (1, 1, '/f/a.png', 'a.png', 'png', 5, 7, 'seen by ocr', 7),
+            (2, 1, '/f/v.mp4', 'v.mp4', 'mp4', 5, 7, NULL, NULL),
+            (3, 1, '/f/big.txt', 'big.txt', 'txt', 5, 7, NULL, NULL),
+            (4, 1, '/f/README', 'README', NULL, 5, 7, 'read me', NULL);
+         INSERT INTO image_embeddings(file_id, model, doc_hash, dim, vec) VALUES (1, 'm', 'h', 1, x'00000000');
+         INSERT INTO video_index(file_id, mtime, duration_ms, shot_count) VALUES (2, 7, 9000, 1);
+         INSERT INTO video_shots(file_id, start_ms, end_ms, ts_ms) VALUES (2, 0, 9000, 0);",
+    )
+    .unwrap();
+    files::reread_all(&conn).unwrap();
+    let count = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!((count("image_embeddings"), count("video_index"), count("video_shots")), (1, 1, 1));
+    let mtimes: Vec<i64> = conn
+        .prepare("SELECT mtime FROM files ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(mtimes, [7, 7, -1, -1], "only files the cap can concern are read again");
+}
