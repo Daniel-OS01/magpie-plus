@@ -842,6 +842,24 @@ fn is_text_ext(path: &Path) -> bool {
     }
 }
 
+/// Can the file's bytes be read right now? One is read, since a locked file
+/// or a cloud file that is offline can open and still not answer.
+fn can_read(path: &Path) -> std::io::Result<()> {
+    use std::io::Read;
+    std::io::copy(&mut std::fs::File::open(path)?.take(1), &mut std::io::sink())?;
+    Ok(())
+}
+
+/// Run `read` on a file, or fail when the file itself cannot be read: what
+/// `read` reports is then about its content. Asked again afterwards because
+/// a share can go offline in between.
+fn while_readable<T>(path: &Path, read: impl FnOnce() -> T) -> std::io::Result<T> {
+    can_read(path)?;
+    let out = read();
+    can_read(path)?;
+    Ok(out)
+}
+
 /// Read the whole file (bounded by the configured cap); reject binary (NUL in
 /// the sniff window); cap chars per the configured limit.
 fn read_text_full(path: &Path, limits: Limits) -> Option<String> {
@@ -1437,14 +1455,24 @@ pub fn needs_image_model(conn: &Connection) -> Result<bool> {
     Ok(clips)
 }
 
-/// Embed every image whose (path, mtime, size) changed. Blocking.
-/// Corrupt/unreadable images get a dim-0 marker so they are not retried.
+/// Embed every image whose (path, mtime, size) changed. Blocking. An image
+/// that does not decode (or that the model rejects) gets a dim-0 marker so it
+/// is not retried; a file that cannot be read now stays pending for a later
+/// pass. Returns the number of images settled either way.
 pub fn embed_pending_images(
     conn: &Connection,
     siglip: &mut crate::siglip::Siglip,
+    progress: impl FnMut(usize, usize),
+) -> Result<usize> {
+    embed_images_with(conn, siglip.namespace(), |img| siglip.embed_dynamic(img), progress)
+}
+
+fn embed_images_with(
+    conn: &Connection,
+    namespace: &str,
+    mut embed: impl FnMut(image::DynamicImage) -> Result<Vec<f32>>,
     mut progress: impl FnMut(usize, usize),
 ) -> Result<usize> {
-    let namespace = siglip.namespace();
     let hashes = image_embedding_hashes(conn, namespace)?;
     let exts = IMAGE_EXTS
         .iter()
@@ -1479,19 +1507,17 @@ pub fn embed_pending_images(
 
     let total = pending.len();
     let mut done = 0usize;
+    let mut settled = 0usize;
     progress(0, total);
     for (id, path, hash) in &pending {
         if crate::threads::stopping(crate::threads::Model::Image) {
             break; // a reload wants the model; its catch-up pass resumes here
         }
-        match open_image(Path::new(path)) {
-            Ok(img) => {
-                match siglip.embed_dynamic(img) {
-                    Ok(vec) => put_image_embedding(conn, namespace, *id, hash, &vec)?,
-                    Err(_) => put_image_embedding(conn, namespace, *id, hash, &[])?,
-                }
-            }
-            Err(_) => put_image_embedding(conn, namespace, *id, hash, &[])?, // failed marker
+        let path = Path::new(path);
+        if let Ok(decoded) = while_readable(path, || open_image(path)) {
+            let vec = decoded.map_err(Into::into).and_then(&mut embed).unwrap_or_default(); // empty: failed marker
+            put_image_embedding(conn, namespace, *id, hash, &vec)?;
+            settled += 1;
         }
         done += 1;
         if done.is_multiple_of(5) || done == total {
@@ -1503,7 +1529,7 @@ pub fn embed_pending_images(
         "DELETE FROM image_embeddings WHERE file_id NOT IN (SELECT id FROM files)",
         [],
     )?;
-    Ok(done)
+    Ok(settled)
 }
 
 // ---------- retrieval ----------
@@ -2459,6 +2485,36 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(p, content).unwrap();
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_read_now_stays_pending() {
+        let dir = std::env::temp_dir().join(format!("magpie-image-pending-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write(&dir, "garbage.png", "not an image");
+        let conn = crate::db::open_in_memory().unwrap();
+        conn.execute("INSERT INTO folders(id, path) VALUES (1, 'f')", []).unwrap();
+        for (id, name) in [(1, "away.png"), (2, "garbage.png")] {
+            conn.execute(
+                "INSERT INTO files(id, folder_id, path, name, ext, size, mtime) VALUES (?1, 1, ?2, ?3, 'png', 1, 1)",
+                params![id, dir.join(name).to_string_lossy(), name],
+            )
+            .unwrap();
+        }
+        let run = || embed_images_with(&conn, "m", |_| Ok(vec![1.0]), |_, _| {}).unwrap();
+        let dims = || -> Vec<(i64, i64)> {
+            let mut stmt = conn.prepare("SELECT file_id, dim FROM image_embeddings ORDER BY file_id").unwrap();
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        assert_eq!(run(), 1);
+        assert_eq!(dims(), [(2, 0)], "only the undecodable image is marked");
+        assert_eq!(run(), 0, "a file still away is not counted as work done");
+
+        image::DynamicImage::new_rgb8(4, 4).save(dir.join("away.png")).unwrap();
+        assert_eq!(run(), 1);
+        assert_eq!(dims(), [(1, 1), (2, 0)]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
