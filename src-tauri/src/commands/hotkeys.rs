@@ -222,9 +222,10 @@ pub(crate) async fn set_hotkey(
         register_hotkeys(&app, summon, selection)
     })
     .map_err(|e| format!("cannot register {hotkey:?}: {e}"))?;
-    {
-        let conn = state.db.lock().await;
-        db::meta_set(&conn, "hotkey", &hotkey).map_err(err_str)?;
+    let saved = db::meta_set(&*state.db.lock().await, "hotkey", &hotkey);
+    if let Err(e) = saved {
+        register_hotkeys(&app, &previous, selection); // as stored
+        return Err(err_str(e));
     }
     // on Wayland the desktop holds the key: rebind it there too, before
     // returning, so Settings reads the new state
@@ -262,8 +263,11 @@ pub(crate) async fn set_selection_hotkey(
         register_hotkeys(&app, summon, selection)
     })
     .map_err(|e| format!("cannot register {hotkey:?}: {e}"))?;
-    let conn = state.db.lock().await;
-    db::meta_set(&conn, "hotkey_selection", &hotkey).map_err(err_str)?;
+    let saved = db::meta_set(&*state.db.lock().await, "hotkey_selection", &hotkey);
+    if let Err(e) = saved {
+        register_hotkeys(&app, &summon, previous.as_deref()); // as stored
+        return Err(err_str(e));
+    }
     Ok(())
 }
 

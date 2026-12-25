@@ -107,7 +107,10 @@ fn import_effect(key: &str) -> Option<Effect> {
 /// The exportable settings in a snapshot, each checked as its setter would
 /// and in the form it is stored. One bad value refuses them all.
 fn checked_meta(meta: &serde_json::Map<String, serde_json::Value>) -> Result<Vec<(&'static str, String)>, String> {
-    use magpie_core::{models, ocr, semantic};
+    use magpie_core::{edit, models, ocr, pins, semantic, workspace};
+    fn reads_as<T: serde::de::DeserializeOwned>(text: Option<&str>) -> bool {
+        text.is_some_and(|v| serde_json::from_str::<T>(v).is_ok())
+    }
     let mut values = Vec::new();
     for &key in EXPORTABLE_META {
         let Some(value) = meta.get(key) else { continue };
@@ -131,8 +134,12 @@ fn checked_meta(meta: &serde_json::Map<String, serde_json::Value>) -> Result<Vec
             models::IMAGE_MODEL_META if text.and_then(models::image_model).is_none() => {
                 return Err("unknown image model in settings".into());
             }
-            "hf_endpoint" => text.is_some(),
-            _ => true,
+            "ui_lang" => matches!(text, Some("en" | "zh")),
+            // a damaged one reads as none: it would wipe the user's own
+            workspace::META_KEY => reads_as::<Vec<workspace::Workspace>>(text),
+            pins::META_KEY => reads_as::<Vec<String>>(text),
+            edit::META_KEY => reads_as::<Vec<edit::EditRule>>(text),
+            _ => text.is_some(),
         };
         if !valid {
             return Err(format!("invalid setting {key}"));
@@ -147,6 +154,22 @@ fn checked_meta(meta: &serde_json::Map<String, serde_json::Value>) -> Result<Vec
         values.push((key, text));
     }
     Ok(values)
+}
+
+/// The two halves of a settings file, meta and frontend. A missing one is
+/// empty; one of another shape refuses the file before anything is written.
+fn snapshot_halves(
+    doc: &serde_json::Value,
+) -> Result<(serde_json::Map<String, serde_json::Value>, serde_json::Value), String> {
+    if doc.get("magpie_settings").and_then(|v| v.as_i64()) != Some(1) {
+        return Err("not a magpie settings file".into());
+    }
+    let half = |key: &str| match doc.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(serde_json::Map::new()),
+        Some(serde_json::Value::Object(m)) => Ok(m.clone()),
+        Some(_) => Err(format!("damaged settings file: {key}")),
+    };
+    Ok((half("meta")?, half("frontend")?.into()))
 }
 
 /// Write what differs from the stored settings, all of it or nothing, and
@@ -203,13 +226,8 @@ pub(crate) async fn import_settings(
 ) -> Result<serde_json::Value, String> {
     let raw = std::fs::read_to_string(&path).map_err(err_str)?;
     let doc: serde_json::Value = serde_json::from_str(&raw).map_err(err_str)?;
-    if doc.get("magpie_settings").and_then(|v| v.as_i64()) != Some(1) {
-        return Err("not a magpie settings file".into());
-    }
-    let values = match doc.get("meta").and_then(|m| m.as_object()) {
-        Some(meta) => checked_meta(meta)?,
-        None => Vec::new(),
-    };
+    let (meta, frontend) = snapshot_halves(&doc)?;
+    let values = checked_meta(&meta)?;
     let imported = {
         let conn = state.db.lock().await;
         let mut ocr = state.ocr.lock().unwrap();
@@ -273,7 +291,7 @@ pub(crate) async fn import_settings(
         let app2 = app.clone();
         tauri::async_runtime::spawn_blocking(move || apply_semantic(&app2));
     }
-    Ok(doc.get("frontend").cloned().unwrap_or(json!({})))
+    Ok(frontend)
 }
 
 /// The user opened a hit — feed the frecency stats (stable identity per
@@ -619,8 +637,15 @@ mod import_tests {
             ("video_hwaccel", json!("2")),
             ("skip_worktrees", json!("yes")),
             ("term_notify", json!("on")),
+            ("ui_lang", json!("fr")),
+            ("workspaces", json!("not json")),
+            ("workspaces", json!([])),
+            ("pinned_folders", json!("{}")),
+            ("edit_with", json!("[1]")),
+            ("scripts_dir", json!(5)),
+            ("app_aliases", json!(5)),
         ] {
-            let err = checked(json!({ "app_aliases": "ff = firefox", key: bad })).unwrap_err();
+            let err = checked(json!({ "clip_max_entries": "1", key: bad })).unwrap_err();
             assert!(err.contains(key), "{key}: {err}");
         }
     }
@@ -638,6 +663,33 @@ mod import_tests {
         assert!(values.contains(&("hf_endpoint", String::new())));
         let mirror = checked(json!({ "hf_endpoint": " https://hf-mirror.com/ " })).unwrap();
         assert_eq!(mirror, [("hf_endpoint", "https://hf-mirror.com".to_string())]);
+    }
+
+    #[test]
+    fn stored_lists_import_as_their_setters_wrote_them() {
+        use magpie_core::{edit, pins, workspace};
+        let conn = db::open_in_memory().unwrap();
+        let item = workspace::Item { kind: "url".into(), target: "https://a.example".into(), title: "A".into() };
+        workspace::add(&conn, "work", item, 1).unwrap();
+        pins::set(&conn, &[std::env::temp_dir().to_string_lossy().into_owned()]).unwrap();
+        let read = |key: &str| db::meta_get(&conn, key).unwrap().unwrap();
+        let rules = serde_json::to_string(&edit::default_rules()).unwrap();
+        let values = checked(json!({
+            "workspaces": read(workspace::META_KEY), "pinned_folders": read(pins::META_KEY),
+            "edit_with": rules, "scripts_dir": "/not/on/this/computer",
+        }));
+        assert_eq!(values.unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_damaged_file_is_refused_whole() {
+        let halves = |doc: serde_json::Value| snapshot_halves(&doc);
+        assert!(halves(json!({ "meta": {} })).is_err(), "not ours");
+        assert!(halves(json!({ "magpie_settings": 1, "meta": [] })).is_err());
+        assert!(halves(json!({ "magpie_settings": 1, "meta": {}, "frontend": "x" })).is_err());
+        let (meta, frontend) = halves(json!({ "magpie_settings": 1, "frontend": null })).unwrap();
+        assert!(meta.is_empty());
+        assert_eq!(frontend, json!({}), "the page reads keys from it");
     }
 
     #[test]
