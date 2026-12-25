@@ -527,7 +527,7 @@ impl<'a> Scan<'a> {
         if let Some(old) = self.known.get(&path_str) {
             if old.mtime == mtime && old.size == size {
                 if image && old.thumb_revision < FILE_THUMB_REVISION {
-                    let thumb = open_image(path).ok().and_then(|img| make_thumb(&img, FILE_THUMB_EDGE));
+                    let thumb = index_thumb(path);
                     self.conn.execute(
                         "UPDATE files SET thumb = coalesce(?1, thumb), thumb_revision = ?2
                          WHERE id = ?3 AND path = ?4 AND mtime = ?5 AND size = ?6 AND thumb_revision < ?2",
@@ -545,11 +545,7 @@ impl<'a> Scan<'a> {
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase());
-        let thumb = if image {
-            open_image(path).ok().and_then(|img| make_thumb(&img, FILE_THUMB_EDGE))
-        } else {
-            None
-        };
+        let thumb = if image { index_thumb(path) } else { None };
         self.conn.execute(
             "INSERT INTO files(folder_id, path, name, ext, size, mtime, content, changed, thumb, thumb_revision)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -1305,8 +1301,9 @@ pub fn all_file_chunk_embeddings(conn: &Connection, namespace: &str) -> Result<V
 
 /// Some downloads keep a JPEG or PNG suffix even when the server sends
 /// WebP. Prefer the signature, retaining the extension for unknown headers.
+/// A PNG too large to decode whole comes back scaled down.
 pub(crate) fn open_image(path: &Path) -> image::ImageResult<image::DynamicImage> {
-    image::ImageReader::open(path)?.with_guessed_format()?.decode()
+    crate::large_image::open(path, &crate::large_image::LIMITS)
 }
 
 fn image_doc_hash(path: &str, mtime: i64, size: i64) -> String {
@@ -1346,6 +1343,18 @@ pub fn thumb_b64_for(path: &Path) -> Option<String> {
     use base64::Engine;
     let img = open_image(path).ok()?;
     make_thumb(&img, 96).map(|b| base64::engine::general_purpose::STANDARD.encode(b))
+}
+
+/// The thumbnail stored for an indexed image. None, with the reason in the
+/// log, when the file does not decode.
+fn index_thumb(path: &Path) -> Option<Vec<u8>> {
+    match open_image(path) {
+        Ok(img) => make_thumb(&img, FILE_THUMB_EDGE),
+        Err(e) => {
+            let _ = e;
+            None
+        }
+    }
 }
 
 /// JPEG thumbnail bytes, bounded by the requested long edge.
@@ -1473,15 +1482,11 @@ pub fn embed_pending_images(
         if crate::threads::stopping(crate::threads::Model::Image) {
             break; // a reload wants the model; its catch-up pass resumes here
         }
-        match open_image(Path::new(path)) {
-            Ok(img) => {
-                match siglip.embed_dynamic(img) {
-                    Ok(vec) => put_image_embedding(conn, namespace, *id, hash, &vec)?,
-                    Err(_) => put_image_embedding(conn, namespace, *id, hash, &[])?,
-                }
-            }
-            Err(_) => put_image_embedding(conn, namespace, *id, hash, &[])?, // failed marker
-        }
+        let vec = siglip.embed_image(Path::new(path)).unwrap_or_else(|e| {
+            log::warn!("no image embedding for {path}: {e}");
+            Vec::new() // failed marker
+        });
+        put_image_embedding(conn, namespace, *id, hash, &vec)?;
         done += 1;
         if done.is_multiple_of(5) || done == total {
             progress(done, total);
@@ -1992,6 +1997,37 @@ mod tests {
         assert!(thumb_b64_for(&path).is_some());
         assert!(preview_b64_for(&path, 32).is_some());
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// The log keeps why an image has no thumbnail, once per version of the
+    /// file.
+    #[test]
+    fn an_image_that_does_not_decode_logs_the_reason_once() {
+        static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        struct Capture;
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record) {
+                LINES.lock().unwrap().push(record.args().to_string());
+            }
+            fn flush(&self) {}
+        }
+        log::set_logger(&Capture).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+        let dir = std::env::temp_dir().join(format!("magpie-broken-image-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("broken-image.png"), "not an image").unwrap();
+        let conn = crate::db::open_in_memory().unwrap();
+        add_folder(&conn, dir.to_str().unwrap()).unwrap();
+        index_folders(&conn, |_| {}).unwrap();
+        index_folders(&conn, |_| {}).unwrap();
+        let mut about = LINES.lock().unwrap().clone();
+        about.retain(|line| line.contains("broken-image.png"));
+        assert_eq!(about.len(), 1, "{about:?}");
+        assert!(about[0].contains("Invalid PNG signature"), "{about:?}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An image clip's preview (#27): a large stored JPEG comes back at most
