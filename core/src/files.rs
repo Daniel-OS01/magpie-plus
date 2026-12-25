@@ -1351,7 +1351,7 @@ fn index_thumb(path: &Path) -> Option<Vec<u8>> {
     match open_image(path) {
         Ok(img) => make_thumb(&img, FILE_THUMB_EDGE),
         Err(e) => {
-            let _ = e;
+            log::warn!("no thumbnail for {}: {e}", path.display());
             None
         }
     }

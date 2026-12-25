@@ -6,9 +6,11 @@
 //! PNG is read row by row and averaged down on the way. Only a few source
 //! rows and the small result are ever in memory.
 
-use image::{DynamicImage, ImageReader, ImageResult};
+use image::error::{DecodingError, ImageFormatHint};
+use image::{DynamicImage, ImageBuffer, ImageError, ImageFormat, ImageReader, ImageResult};
+use std::io::BufReader;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 pub(crate) struct Limits {
     /// Bytes an image may take decoded whole. A PNG above it is scaled down
@@ -30,6 +32,9 @@ pub(crate) const LIMITS: Limits = Limits {
     scaled_pixels: 24_000_000,
 };
 
+/// Bytes the `png` crate may allocate for one row and for metadata.
+const PNG_BUFFERS: usize = 16 << 20;
+
 /// Held while a large image is decoded, so that indexing, OCR and a preview
 /// never pay for two at once.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -38,18 +43,100 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 /// only when the signature is unknown.
 pub(crate) fn open(path: &Path, limits: &Limits) -> ImageResult<DynamicImage> {
     let mut reader = ImageReader::open(path)?.with_guessed_format()?;
+    let format = reader.format();
     let mut whole = image::Limits::default();
     whole.max_alloc = Some(limits.whole);
     reader.limits(whole);
-    reader.decode()
+    match reader.decode() {
+        Err(ImageError::Limits(_)) if format == Some(ImageFormat::Png) => scaled_png(path, limits),
+        result => result,
+    }
+}
+
+/// Read a PNG row by row into an image at most `scaled_pixels` large: each
+/// pixel is the average of a square of source pixels, 8 bits a channel.
+fn scaled_png(path: &Path, limits: &Limits) -> ImageResult<DynamicImage> {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let file = BufReader::new(std::fs::File::open(path)?);
+    let mut decoder = png::Decoder::new_with_limits(file, png::Limits { bytes: PNG_BUFFERS });
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+
+    let mut reader = decoder.read_info().map_err(png_error)?;
+    let (width, height) = reader.info().size();
+    let channels = reader.output_color_type().0.samples();
+    // what the `image` crate would allocate: a palette becomes RGB or RGBA
+    let depth = if reader.info().bit_depth == png::BitDepth::Sixteen { 2 } else { 1 };
+    let bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(channels as u64 * depth);
+    if bytes > limits.ceiling {
+        return Err(refused(format!(
+            "needs {} MiB decoded, over the {} MiB ceiling",
+            bytes >> 20,
+            limits.ceiling >> 20
+        )));
+    }
+    // an interlaced file spreads each part of the picture over seven passes,
+    // so averaging it would need the whole picture in memory
+    if reader.info().interlaced {
+        return Err(refused(format!("needs {} MiB decoded and is interlaced", bytes >> 20)));
+    }
+
+    let mut factor = 1u32;
+    while u64::from(width.div_ceil(factor)) * u64::from(height.div_ceil(factor)) > limits.scaled_pixels {
+        factor += 1;
+    }
+    let (out_width, out_height) = (width.div_ceil(factor), height.div_ceil(factor));
+    let mut sums = vec![0u32; out_width as usize * channels];
+    let mut out = Vec::with_capacity(sums.len() * out_height as usize);
+    let mut rows = 0u32;
+    while let Some(row) = reader.next_row().map_err(png_error)? {
+        let squares = row.data().chunks(factor as usize * channels);
+        for (sum, square) in sums.chunks_exact_mut(channels).zip(squares) {
+            for pixel in square.chunks_exact(channels) {
+                for (total, value) in sum.iter_mut().zip(pixel) {
+                    *total += u32::from(*value);
+                }
+            }
+        }
+        rows += 1;
+        if rows.is_multiple_of(factor) || rows == height {
+            let square_rows = (rows - 1) % factor + 1;
+            for (x, sum) in (0u32..).zip(sums.chunks_exact(channels)) {
+                let count = factor.min(width - x * factor) * square_rows;
+                out.extend(sum.iter().map(|total| ((total + count / 2) / count) as u8));
+            }
+            sums.fill(0);
+        }
+    }
+    match channels {
+        1 => ImageBuffer::from_raw(out_width, out_height, out).map(DynamicImage::ImageLuma8),
+        2 => ImageBuffer::from_raw(out_width, out_height, out).map(DynamicImage::ImageLumaA8),
+        3 => ImageBuffer::from_raw(out_width, out_height, out).map(DynamicImage::ImageRgb8),
+        _ => ImageBuffer::from_raw(out_width, out_height, out).map(DynamicImage::ImageRgba8),
+    }
+    .ok_or_else(|| refused("has fewer rows than its header says".into()))
+}
+
+fn refused(reason: String) -> ImageError {
+    ImageError::Decoding(DecodingError::new(ImageFormatHint::Exact(ImageFormat::Png), reason))
+}
+
+/// An I/O error keeps its type: OCR retries a file another program has locked.
+fn png_error(error: png::DecodingError) -> ImageError {
+    match error {
+        png::DecodingError::IoError(error) => ImageError::IoError(error),
+        error => ImageError::Decoding(DecodingError::new(ImageFormatHint::Exact(ImageFormat::Png), error)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{ColorType, GenericImageView, ImageBuffer, Rgba};
+    use image::{ColorType, GenericImageView, Rgba};
     use std::path::PathBuf;
-    use std::sync::PoisonError;
     use std::time::Duration;
 
     /// Small enough that [`large_png`] stands for a file of a gigabyte.

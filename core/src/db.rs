@@ -475,7 +475,7 @@ fn migrate_steps(conn: &Connection) -> Result<()> {
     // Retry failed images once after each decoder fix: formats read from the
     // header, then PNGs too large to decode whole. Successful embeddings and
     // existing OCR content remain valid.
-    for fix in ["image_header_retry"] {
+    for fix in ["image_header_retry", "large_png_retry"] {
         if meta_get(conn, fix)?.is_some() {
             continue;
         }
