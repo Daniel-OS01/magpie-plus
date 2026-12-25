@@ -61,7 +61,8 @@ Copy-Item -LiteralPath "$stage/onnxruntime.dll" -Destination $portable
 Copy-Item -LiteralPath "$stage/Magpie-LICENSE.txt" -Destination "$portable/licenses/"
 Copy-Item -LiteralPath "$stage/LICENSE" -Destination "$portable/licenses/ONNX-Runtime-LICENSE.txt"
 Copy-Item -LiteralPath "$stage/ThirdPartyNotices.txt" -Destination "$portable/licenses/ONNX-Runtime-ThirdPartyNotices.txt"
-Compress-Archive -Path "$portable/*" -DestinationPath (Join-Path $targetDir 'magpie-plus_0.6.12_x64-portable.zip')
+$version = (Get-Content -Raw -LiteralPath 'src-tauri/tauri.conf.json' | ConvertFrom-Json).version
+Compress-Archive -Path "$portable/*" -DestinationPath (Join-Path $targetDir "magpie-plus_${version}_x64-portable.zip")
 ```
 
 Include a portable README with the same prerequisites and profile behavior. Inspect both payloads with `7z l -slt <artifact>`. The Windows CI and manual Release workflow both use the same staging script and overlay.
