@@ -85,15 +85,11 @@ pub(crate) async fn set_token(
 pub(crate) async fn disconnect_github(state: State<'_, AppState>) -> Result<(), String> {
     // hold the sync flag while forgetting: a sync that started in between
     // would have read the old token and written the stars back
-    if state.sync_running.swap(true, Ordering::SeqCst) {
+    let Some(running) = Running::take(&state.sync_running) else {
         return Err("sync is running; try again when it finishes".into());
-    }
-    let forgotten = {
-        let mut conn = state.db.lock().await;
-        db::forget_github(&mut conn).map_err(err_str)
     };
-    state.sync_running.store(false, Ordering::SeqCst);
-    forgotten?;
+    db::forget_github(&mut *state.db.lock().await).map_err(err_str)?;
+    drop(running);
     reload_store(&state.db_path, &state.store);
     log::info!("github disconnected");
     Ok(())
@@ -115,17 +111,16 @@ pub(crate) fn open_repo(app: AppHandle, url: String) -> Result<(), String> {
 
 // ---------- local files ----------
 
-/// Wipe the whole star index (repos, READMEs, vectors) and sync from zero.
+/// Sync the whole star index (repos, READMEs, vectors) from zero. The old
+/// one goes once GitHub has listed the stars, so a failed rebuild keeps it.
 #[tauri::command]
-pub(crate) async fn rebuild_stars(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    if state.sync_running.load(Ordering::SeqCst) {
+pub(crate) fn rebuild_stars(app: AppHandle) -> Result<(), String> {
+    if is_hebrew_local(&app) {
+        return Err("star sync is off in this build".into());
+    }
+    if !start_star_sync(app, true) {
         return Err("sync is running; try again when it finishes".into());
     }
-    {
-        let conn = state.db.lock().await;
-        conn.execute("DELETE FROM repos", []).map_err(err_str)?;
-    }
-    spawn_sync(app);
     Ok(())
 }
 
@@ -145,21 +140,42 @@ pub(crate) fn spawn_launch_sync(app: AppHandle) {
 }
 
 pub(crate) fn spawn_sync(app: AppHandle) {
+    start_star_sync(app, false);
+}
+
+/// Holds a "running" flag, and gives it back on a panic too: otherwise every
+/// later sync would be refused until a restart.
+struct Running(Arc<AtomicBool>);
+
+impl Running {
+    /// None when somebody holds it already.
+    fn take(flag: &Arc<AtomicBool>) -> Option<Self> {
+        (!flag.swap(true, Ordering::SeqCst)).then(|| Running(flag.clone()))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// False when no sync was started: one is running, or this build has none.
+fn start_star_sync(app: AppHandle, rebuild: bool) -> bool {
     if is_hebrew_local(&app) {
-        return;
+        return false;
     }
     let state = app.state::<AppState>();
-    if state.sync_running.swap(true, Ordering::SeqCst) {
-        return; // already running
-    }
-    let running = state.sync_running.clone();
+    let Some(running) = Running::take(&state.sync_running) else {
+        return false; // already running
+    };
     let embedder = state.embedder.clone();
     let db_path = state.db_path.clone();
     let store = state.store.clone();
     tauri::async_runtime::spawn(async move {
-        let outcome = run_sync(app.clone(), db_path.clone(), embedder).await;
+        let outcome = run_sync(app.clone(), db_path.clone(), embedder, rebuild).await;
         reload_store(&db_path, &store);
-        running.store(false, Ordering::SeqCst);
+        drop(running);
         match outcome {
             Ok(v) => {
                 let _ = app.emit("sync-done", v);
@@ -176,23 +192,28 @@ pub(crate) fn spawn_sync(app: AppHandle) {
             }
         }
     });
+    true
 }
 
 pub(crate) async fn run_sync(
     app: AppHandle,
     db_path: PathBuf,
     embedder: Arc<StdMutex<Option<Embedder>>>,
+    rebuild: bool,
 ) -> Result<serde_json::Value> {
     // own connection: WAL lets the search connection keep reading meanwhile
     let mut conn = db::open(&db_path)?;
     let Some(token) = db::meta_get(&conn, "token")? else {
+        if rebuild {
+            anyhow::bail!("no GitHub token; add one to rebuild the stars");
+        }
         // fresh install, nothing to sync yet — not an error
         return Ok(json!({ "skipped": "no_token" }));
     };
     let client = GithubClient::new(&token)?;
 
     let progress_app = app.clone();
-    let synced = sync::sync(&mut conn, &client, move |p| {
+    let synced = sync::sync(&mut conn, &client, rebuild, move |p| {
         let _ = progress_app.emit("sync-progress", &p);
     })
     .await;
@@ -241,3 +262,20 @@ pub(crate) async fn run_sync(
     Ok(json!({ "report": report, "embedded": embedded }))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sync_that_panics_does_not_block_the_next() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let first = Running::take(&flag).unwrap();
+        assert!(Running::take(&flag).is_none(), "one at a time");
+        let died = std::thread::spawn(move || {
+            let _held = first;
+            panic!("expected by this test");
+        });
+        assert!(died.join().is_err());
+        assert!(Running::take(&flag).is_some());
+    }
+}

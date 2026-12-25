@@ -46,9 +46,11 @@ pub fn ensure_embed_model(conn: &Connection) -> Result<()> {
 }
 
 /// Network + db stages. Does NOT embed; call `embed_pending` afterwards.
+/// `rebuild` drops the old index first, but only once the listing is in hand.
 pub async fn sync(
     conn: &mut Connection,
     client: &GithubClient,
+    rebuild: bool,
     progress: impl Fn(Progress) + Send,
 ) -> Result<SyncReport> {
     ensure_embed_model(conn)?;
@@ -62,11 +64,7 @@ pub async fn sync(
     report.total = starred.len();
 
     // 2. upsert + prune
-    for (_, repo) in &starred {
-        db::upsert_repo(conn, repo)?;
-    }
-    let keep: Vec<i64> = starred.iter().map(|(_, r)| r.id).collect();
-    report.removed = db::delete_repos_not_in(conn, &keep)?;
+    report.removed = store_listing(conn, &starred, rebuild)?;
 
     // 3. READMEs for new or pushed-since-last-fetch repos
     let stale = {
@@ -112,6 +110,20 @@ pub async fn sync(
 
     db::meta_set(conn, "last_sync", &now_unix())?;
     Ok(report)
+}
+
+/// Mirror the starred listing into the index. Returns the repos pruned; a
+/// rebuild replaces everything and counts none.
+fn store_listing(conn: &mut Connection, starred: &[(String, db::Repo)], rebuild: bool) -> Result<usize> {
+    if rebuild {
+        db::replace_repos(conn, starred.iter().map(|(_, r)| r))?;
+        return Ok(0);
+    }
+    for (_, repo) in starred {
+        db::upsert_repo(conn, repo)?;
+    }
+    let keep: Vec<i64> = starred.iter().map(|(_, r)| r.id).collect();
+    db::delete_repos_not_in(conn, &keep)
 }
 
 /// Decide which repos need a README request this sync.
@@ -276,6 +288,31 @@ mod tests {
         let t3 = stale.iter().find(|t| t.0 == 3).unwrap();
         assert_eq!(t3.3, "t2");
         assert_eq!(t3.2.as_deref(), Some("etag-3"));
+    }
+
+    #[test]
+    fn a_rebuild_replaces_the_index_only_after_listing() {
+        let mut conn = db::open_in_memory().unwrap();
+        ensure_embed_model(&conn).unwrap();
+        for id in [1, 2] {
+            db::upsert_repo(&conn, &repo(id, Some("t1"))).unwrap();
+            db::set_readme(&conn, id, Some("text"), Some("etag"), Some("t1")).unwrap();
+            db::put_repo_chunks(&conn, id, "h", &[vec![1.0]]).unwrap();
+        }
+        // a token no header can carry fails the listing without a network
+        let client = GithubClient::new("bad\ntoken").unwrap();
+        futures::executor::block_on(sync(&mut conn, &client, true, |_| {})).unwrap_err();
+        let states = db::repo_sync_states(&conn).unwrap();
+        assert_eq!(states.len(), 2, "a failed listing keeps the index");
+        assert!(states.iter().all(|s| s.has_readme));
+        assert_eq!(db::all_repo_chunk_embeddings(&conn).unwrap().len(), 2);
+
+        let listing: Vec<_> = [2, 3].map(|id| (String::new(), repo(id, Some("t1")))).into();
+        store_listing(&mut conn, &listing, true).unwrap();
+        let states = db::repo_sync_states(&conn).unwrap();
+        assert_eq!(states.iter().map(|s| s.id).collect::<Vec<_>>(), [2, 3]);
+        assert!(states.iter().all(|s| !s.has_readme && s.readme_etag.is_none() && s.readme_pushed_at.is_none()));
+        assert!(db::all_repo_chunk_embeddings(&conn).unwrap().is_empty());
     }
 
     #[test]

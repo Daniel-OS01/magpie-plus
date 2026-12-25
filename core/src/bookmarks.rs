@@ -56,7 +56,7 @@ fn parse_chromium(browser: &str, path: &Path, out: &mut Vec<RawBookmark>) -> Res
     let raw = std::fs::read_to_string(path)?;
     let json: serde_json::Value = serde_json::from_str(&raw)?;
     let Some(roots) = json.get("roots").and_then(|r| r.as_object()) else {
-        return Ok(());
+        anyhow::bail!("no bookmark roots");
     };
     for (_, root) in roots {
         walk_chromium(browser, root, "", out);
@@ -169,22 +169,36 @@ fn parse_firefox(browser: &str, path: &Path, out: &mut Vec<RawBookmark>) -> Resu
 
 /// Read every discovered bookmark store and mirror it into the index.
 pub fn sync_bookmarks(conn: &Connection) -> Result<BookmarkReport> {
+    sync_profiles(conn, &crate::browsers::profiles())
+}
+
+fn sync_profiles(conn: &Connection, profiles: &[crate::browsers::Profile]) -> Result<BookmarkReport> {
     let mut raw = Vec::new();
+    // rows carry only the browser name, so one unreadable profile keeps
+    // every row of its browser until a read succeeds
+    let mut unread: Vec<&str> = Vec::new();
     let mut report = BookmarkReport::default();
     use crate::browsers::Engine;
-    for profile in crate::browsers::profiles() {
+    for profile in profiles {
         let (browser, path) = (profile.browser.clone(), profile.bookmarks_file());
         if !path.is_file() {
             continue; // a Chromium profile with history but no bookmarks yet
         }
-        let before = raw.len();
+        let mut rows = Vec::new();
         let res = match profile.engine {
-            Engine::Gecko => parse_firefox(&browser, &path, &mut raw),
-            Engine::Chromium => parse_chromium(&browser, &path, &mut raw),
+            Engine::Gecko => parse_firefox(&browser, &path, &mut rows),
+            Engine::Chromium => parse_chromium(&browser, &path, &mut rows),
         };
-        if res.is_ok() && raw.len() > before && !report.browsers.contains(&browser) {
+        if let Err(e) = res {
+            let kind = crate::browsers::failure_kind(&e);
+            log::warn!("bookmarks of a {browser} profile not read, keeping the indexed ones: {kind}");
+            unread.push(&profile.browser);
+            continue; // rows read before the failure are not the whole profile
+        }
+        if !rows.is_empty() && !report.browsers.contains(&browser) {
             report.browsers.push(browser);
         }
+        raw.append(&mut rows);
     }
 
     let tx = crate::db::write_tx(conn)?;
@@ -211,6 +225,9 @@ pub fn sync_bookmarks(conn: &Connection) -> Result<BookmarkReport> {
         let mut stmt = tx.prepare("INSERT OR IGNORE INTO keep_bm(id) VALUES (?1)")?;
         for id in &seen {
             stmt.execute([id])?;
+        }
+        for browser in &unread {
+            tx.execute("INSERT OR IGNORE INTO keep_bm(id) SELECT id FROM bookmarks WHERE browser = ?1", [browser])?;
         }
     }
     report.removed = tx.execute("DELETE FROM bookmarks WHERE id NOT IN (SELECT id FROM keep_bm)", [])?;
@@ -481,5 +498,63 @@ mod tests {
         let got = bookmarks_by_ids(&conn, &hits, &Default::default()).unwrap();
         assert_eq!(got[0].title, "Web Scraping Guide");
         assert_eq!(bookmark_count(&conn).unwrap(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_profile_keeps_its_rows() {
+        use crate::browsers::{Engine, Profile};
+        let root = std::env::temp_dir().join(format!("magpie-bm-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let profile = |browser: &str, name: &str| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            Profile { browser: browser.into(), dir, engine: Engine::Chromium }
+        };
+        let write = |p: &Profile, urls: &[&str]| {
+            let children: Vec<_> =
+                urls.iter().map(|u| serde_json::json!({ "type": "url", "name": u, "url": u })).collect();
+            let json = serde_json::json!({ "roots": { "other": { "type": "folder", "name": "", "children": children } } });
+            std::fs::write(p.bookmarks_file(), json.to_string()).unwrap();
+        };
+        let conn = crate::db::open_in_memory().unwrap();
+        let urls = || -> Vec<String> {
+            let mut stmt = conn.prepare("SELECT url FROM bookmarks ORDER BY url").unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let all = [profile("chrome", "one"), profile("chrome", "two"), profile("edge", "edge")];
+        write(&all[0], &["https://a.example"]);
+        write(&all[1], &["https://b.example"]);
+        write(&all[2], &["https://c.example"]);
+        sync_profiles(&conn, &all).unwrap();
+        assert_eq!(urls(), ["https://a.example", "https://b.example", "https://c.example"]);
+        conn.execute(
+            "INSERT INTO bookmark_vecs(bookmark_id, doc_hash, dim, vec) SELECT id, 'h', 0, x'' FROM bookmarks",
+            [],
+        )
+        .unwrap();
+
+        // the other browser is still mirrored while one chrome profile fails
+        write(&all[2], &[]);
+        for broken in ["{\"roots\": {\"other\": {\"chil", "", "{}"] {
+            std::fs::write(all[0].bookmarks_file(), broken).unwrap();
+            sync_profiles(&conn, &all).unwrap();
+            assert_eq!(urls(), ["https://a.example", "https://b.example"], "{broken:?}");
+        }
+        let vecs: i64 = conn.query_row("SELECT COUNT(*) FROM bookmark_vecs", [], |r| r.get(0)).unwrap();
+        assert_eq!(vecs, 2, "vectors stay with their rows");
+
+        write(&all[0], &[]);
+        sync_profiles(&conn, &all).unwrap();
+        assert_eq!(urls(), ["https://b.example"], "a valid empty file prunes");
+        std::fs::remove_file(all[1].bookmarks_file()).unwrap();
+        sync_profiles(&conn, &all).unwrap();
+        assert!(urls().is_empty(), "a removed file prunes");
+        write(&all[2], &["https://c.example"]);
+        sync_profiles(&conn, &all).unwrap();
+        assert_eq!(urls(), ["https://c.example"]);
+        sync_profiles(&conn, &all[..2]).unwrap();
+        assert!(urls().is_empty(), "a removed profile prunes");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

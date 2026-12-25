@@ -913,6 +913,18 @@ pub fn upsert_repo(conn: &Connection, repo: &Repo) -> Result<()> {
     Ok(())
 }
 
+/// Start the star index over from `repos`: READMEs, ETags and vectors go with
+/// the old rows. One transaction, so a failure leaves the old index.
+pub fn replace_repos<'a>(conn: &mut Connection, repos: impl Iterator<Item = &'a Repo>) -> Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute("DELETE FROM repos", [])?; // chunks and FTS rows follow (cascade, trigger)
+    for repo in repos {
+        upsert_repo(&tx, repo)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Delete repos whose id is NOT in `keep` (unstarred). Returns number removed.
 pub fn delete_repos_not_in(conn: &mut Connection, keep: &[i64]) -> Result<usize> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
