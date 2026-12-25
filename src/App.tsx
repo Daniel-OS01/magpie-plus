@@ -1,4 +1,5 @@
 import { runConfirmedAction } from "./confirmed-action";
+import { recordedKey, sendClipText, shortcutKey, tabIndex } from "./palette";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
@@ -2046,7 +2047,7 @@ export default function App() {
   const acceptImageQuery = useCallback((iq: ImageQuery) => {
     setQuery("");
     setImageQuery(iq);
-    setSourceIdx(0); // images live in the local source
+    setSourceIdx(tabIndex(sourcesRef.current, "local")); // images live in the local source
     setShowSettings(false);
     inputRef.current?.focus();
   }, []);
@@ -3766,7 +3767,7 @@ export default function App() {
         }
         setSelected(next);
       };
-      switch (e.key) {
+      switch (shortcutKey(e)) {
         case "ArrowDown":
           e.preventDefault();
           if (topRowActive && (calcHit || bangHit) && max >= 0) {
@@ -3852,12 +3853,10 @@ export default function App() {
             }
           } else if (source === "clips" && selAnchor != null && selHi > selLo) {
             // multi-select: copy every selected clip, list order, one per line
-            const joined = results
-              .slice(selLo, selHi + 1)
-              .filter((r) => r.kind === "clip" && r.clip_kind !== "image")
-              .map((r) => (r as ClipHit).content)
-              .join("\n");
-            void invoke("copy_clip", { text: joined }).then(finishAction);
+            const sent = sendClipText(results.slice(selLo, selHi + 1), (text) => {
+              void invoke("copy_clip", { text }).then(finishAction);
+            });
+            if (!sent) setNotice(t("Images are copied one at a time"));
           } else {
             openHit(results[selected]);
           }
@@ -7708,8 +7707,7 @@ function chordFromEvent(e: React.KeyboardEvent): {
   if (e.altKey) parts.push("Alt");
   if (e.shiftKey) parts.push("Shift");
   if (e.metaKey) parts.push("Super");
-  let key = e.key.length === 1 ? e.key.toUpperCase() : e.key;
-  if (e.key === " ") key = "Space";
+  const key = recordedKey(e);
   const strongModifier = e.ctrlKey || e.altKey || e.metaKey;
   if (!strongModifier && !/^F([1-9]|1[0-9]|2[0-4])$/.test(key)) {
     return { error: "use Ctrl/Alt/Win plus a key, or an F-key" };

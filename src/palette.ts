@@ -1,0 +1,73 @@
+type KeyPress = Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "altKey" | "shiftKey" | "metaKey">;
+
+const LATIN = /^[a-z]$/i;
+
+/// The key to match shortcuts on. Under Ctrl or Cmd a layout without Latin
+/// letters (Hebrew: C types "ב") falls back to the physical key; a Latin
+/// letter stays as typed, so Dvorak and AZERTY keep their own positions. Not
+/// with Alt: AltGr arrives as Ctrl+Alt and types letters (Polish "ć").
+export function shortcutKey(e: KeyPress): string {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || LATIN.test(e.key)) return e.key;
+  return /^Key([A-Z])$/.exec(e.code)?.[1].toLowerCase() ?? e.key;
+}
+
+/// Names the global-hotkey crate accepts for the punctuation keys.
+const PUNCTUATION: Record<string, string> = {
+  Backquote: "`",
+  Backslash: "\\",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Comma: ",",
+  Equal: "=",
+  Minus: "-",
+  Period: ".",
+  Quote: "'",
+  Semicolon: ";",
+  Slash: "/",
+};
+
+/// Where the Hebrew layout types ASCII punctuation on another key's place.
+const HEBREW: Record<string, string> = {
+  KeyQ: "/",
+  KeyW: "'",
+  Quote: ",",
+  Slash: ".",
+  Backquote: ";",
+  BracketLeft: "]",
+  BracketRight: "[",
+};
+
+/// The key's name in a recorded global shortcut, one the backend can
+/// register: the physical key wherever the character is not ("ש", "!").
+export function recordedKey(e: KeyPress): string {
+  if (LATIN.test(e.key)) return e.key.toUpperCase();
+  if (e.key === " ") return "Space";
+  if (e.key.length === 1 && /^Numpad(\d|Add|Decimal|Divide|Multiply|Subtract)$/.test(e.code)) return e.code;
+  const digit = /^Digit(\d)$/.exec(e.code);
+  if (digit) return digit[1];
+  // punctuation of another Latin layout (Dvorak: W types ",") stays as typed
+  const ascii = /^[!-~]$/.test(e.key) && HEBREW[e.code] !== e.key;
+  const letter = /^Key([A-Z])$/.exec(e.code);
+  if (letter) return ascii ? e.key : letter[1];
+  return ascii && !e.shiftKey ? e.key : PUNCTUATION[e.code] ?? e.key;
+}
+
+/// Hands the text of a range of clips, one per line, to `send`. Image clips
+/// have no text; with nothing to send it returns false, so an empty string
+/// never replaces the clipboard.
+export function sendClipText(
+  range: { kind: string; clip_kind?: string; content?: string }[],
+  send: (text: string) => void,
+): boolean {
+  const text = range
+    .filter((r) => r.kind === "clip" && r.clip_kind !== "image")
+    .map((r) => r.content)
+    .join("\n");
+  if (text) send(text);
+  return text !== "";
+}
+
+/// Where a tab sits in the user's own order; the first tab when it is hidden.
+export function tabIndex(tabs: { id: string }[], id: string): number {
+  return Math.max(0, tabs.findIndex((tab) => tab.id === id));
+}
