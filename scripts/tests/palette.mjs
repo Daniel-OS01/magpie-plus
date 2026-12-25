@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { recordedKey, shortcutKey } from "../../src/palette.ts";
+import { recordedKey, sendClipText, shortcutKey } from "../../src/palette.ts";
 
 const press = (key, code, ...mods) => ({
   key,
@@ -42,3 +42,12 @@ for (const [name, ...event] of [
 ]) {
   assert.equal(recordedKey(press(...event)), name);
 }
+
+// A range of only image clips must not reach the clipboard.
+const image = { kind: "clip", clip_kind: "image", content: "" };
+const clip = (content) => ({ kind: "clip", clip_kind: "text", content });
+const sent = [];
+assert.equal(sendClipText([image, image], (text) => sent.push(text)), false);
+assert.deepEqual(sent, []);
+assert.equal(sendClipText([clip("a"), image, clip("b")], (text) => sent.push(text)), true);
+assert.deepEqual(sent, ["a\nb"]);

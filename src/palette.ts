@@ -49,3 +49,18 @@ export function recordedKey(e: KeyPress): string {
   if (letter) return ascii ? e.key : letter[1];
   return ascii && !e.shiftKey ? e.key : PUNCTUATION[e.code] ?? e.key;
 }
+
+/// Hands the text of a range of clips, one per line, to `send`. Image clips
+/// have no text; with nothing to send it returns false, so an empty string
+/// never replaces the clipboard.
+export function sendClipText(
+  range: { kind: string; clip_kind?: string; content?: string }[],
+  send: (text: string) => void,
+): boolean {
+  const text = range
+    .filter((r) => r.kind === "clip" && r.clip_kind !== "image")
+    .map((r) => r.content)
+    .join("\n");
+  if (text) send(text);
+  return text !== "";
+}

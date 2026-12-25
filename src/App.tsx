@@ -1,5 +1,5 @@
 import { runConfirmedAction } from "./confirmed-action";
-import { recordedKey, shortcutKey } from "./palette";
+import { recordedKey, sendClipText, shortcutKey } from "./palette";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
@@ -3843,12 +3843,10 @@ export default function App() {
             }
           } else if (source === "clips" && selAnchor != null && selHi > selLo) {
             // multi-select: copy every selected clip, list order, one per line
-            const joined = results
-              .slice(selLo, selHi + 1)
-              .filter((r) => r.kind === "clip" && r.clip_kind !== "image")
-              .map((r) => (r as ClipHit).content)
-              .join("\n");
-            void invoke("copy_clip", { text: joined }).then(finishAction);
+            const sent = sendClipText(results.slice(selLo, selHi + 1), (text) => {
+              void invoke("copy_clip", { text }).then(finishAction);
+            });
+            if (!sent) setNotice(t("Images are copied one at a time"));
           } else {
             openHit(results[selected]);
           }
