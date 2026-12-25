@@ -47,14 +47,15 @@ pub fn eval(query: &str) -> Option<CalcResult> {
         return None;
     }
     let mut p = Parser { s: q.as_bytes(), i: 0, used_base_literal: false };
-    let v = p.expr(0)?;
+    let Num { v, err } = p.expr(0)?;
     p.skip_ws();
     if p.i != p.s.len() || !v.is_finite() {
         return None;
     }
     let alt = (p.used_base_literal && v.fract() == 0.0 && v.abs() < 9e15)
         .then(|| format!("0x{:X}", v as i64));
-    Some(CalcResult { value: fmt_num(v), alt })
+    let value = if v.abs() < SMALL { small(v, err) } else { fmt_num(v) };
+    Some(CalcResult { value, alt })
 }
 
 /// Digit groups joined by dashes or slashes with no spaces, as in dates
@@ -78,12 +79,66 @@ fn reads_as_identifier(q: &str) -> bool {
     groups.len() >= 3 || groups.iter().any(|g| g.len() > 1 && g.starts_with('0'))
 }
 
+/// Below this, `{:.6}` drops digits and six significant ones are kept instead.
+const SMALL: f64 = 0.001;
+
+/// A value under `SMALL`: six significant digits, but none that `err`, the
+/// rounding error it may carry, makes meaningless (0.1+0.2-0.3 is 0). At or
+/// under 1e-15 there is nothing to read but zeros.
+fn small(v: f64, err: f64) -> String {
+    if v.abs() <= err.max(1e-15) {
+        return "0".into();
+    }
+    let exact = -err.max(1e-300).log10().ceil();
+    let decimals = (5.0 - v.abs().log10().floor()).min(exact).max(0.0) as usize;
+    let s = format!("{v:.decimals$}");
+    match s.trim_end_matches('0').trim_end_matches('.') {
+        "-0" | "-" | "" => "0".into(),
+        s => s.to_string(),
+    }
+}
+
 fn fmt_num(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{}", v as i64)
     } else {
         let s = format!("{v:.6}");
         s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// A number and a bound on the rounding error it has gathered.
+#[derive(Clone, Copy)]
+struct Num {
+    v: f64,
+    err: f64,
+}
+
+impl Num {
+    /// `v` as computed from operands that already carried `err`.
+    fn new(v: f64, err: f64) -> Self {
+        Self { v, err: err + v.abs() * f64::EPSILON }
+    }
+
+    fn apply(self, op: u8, b: Num) -> Option<Num> {
+        let a = self;
+        Some(match op {
+            b'+' => Num::new(a.v + b.v, a.err + b.err),
+            b'-' => Num::new(a.v - b.v, a.err + b.err),
+            b'*' => Num::new(a.v * b.v, a.v.abs() * b.err + b.v.abs() * a.err),
+            b'/' => {
+                let v = a.v / b.v;
+                Num::new(v, (a.err + v.abs() * b.err) / b.v.abs())
+            }
+            b'%' if b.v == 0.0 => return None,
+            b'%' => Num::new(a.v % b.v, a.err + (a.v / b.v).abs() * b.err),
+            b'^' => {
+                let v = a.v.powf(b.v);
+                let relative = if a.v == 0.0 { 0.0 } else { (b.v * a.err / a.v).abs() + (a.v.abs().ln() * b.err).abs() };
+                Num::new(v, v.abs() * relative)
+            }
+            _ => unreachable!(),
+        })
     }
 }
 
@@ -100,7 +155,7 @@ impl Parser<'_> {
         }
     }
 
-    fn expr(&mut self, min_bp: u8) -> Option<f64> {
+    fn expr(&mut self, min_bp: u8) -> Option<Num> {
         self.skip_ws();
         let mut lhs = match self.s.get(self.i)? {
             b'(' => {
@@ -115,9 +170,10 @@ impl Parser<'_> {
             }
             b'-' => {
                 self.i += 1;
-                -self.expr(7)?
+                let n = self.expr(7)?;
+                Num { v: -n.v, ..n }
             }
-            _ => self.number()?,
+            _ => Num::new(self.number()?, 0.0),
         };
         loop {
             self.skip_ws();
@@ -135,20 +191,7 @@ impl Parser<'_> {
             }
             self.i += 1;
             let rhs = self.expr(r_bp)?;
-            lhs = match op {
-                b'+' => lhs + rhs,
-                b'-' => lhs - rhs,
-                b'*' => lhs * rhs,
-                b'/' => lhs / rhs,
-                b'%' => {
-                    if rhs == 0.0 {
-                        return None;
-                    }
-                    lhs % rhs
-                }
-                b'^' => lhs.powf(rhs),
-                _ => unreachable!(),
-            };
+            lhs = lhs.apply(op, rhs)?;
         }
         Some(lhs)
     }
@@ -253,8 +296,10 @@ fn eval_conversion(q: &str) -> Option<CalcResult> {
     }
     for table in [DATA, LENGTH, MASS] {
         if let (Some((_, ff)), Some((tn, tf))) = (find_unit(table, from_txt), find_unit(table, to_txt)) {
-            let v = round6(n * ff / tf);
-            return Some(CalcResult { value: format!("{} {tn}", fmt_num(v)), alt: None });
+            let v = n * ff / tf;
+            // no subtraction here, so a tiny result is real and never noise
+            let num = if v.abs() < SMALL { small(v, 0.0) } else { fmt_num(round6(v)) };
+            return Some(CalcResult { value: format!("{num} {tn}"), alt: None });
         }
     }
     None
@@ -309,16 +354,16 @@ fn eval_date(q: &str) -> Option<CalcResult> {
         let n = n * sign;
         let months = |m: i64| {
             if m >= 0 {
-                d.checked_add_months(chrono::Months::new(m as u32))
+                d.checked_add_months(chrono::Months::new(u32::try_from(m).ok()?))
             } else {
-                d.checked_sub_months(chrono::Months::new((-m) as u32))
+                d.checked_sub_months(chrono::Months::new(u32::try_from(-m).ok()?))
             }
         };
         match u {
-            'd' => d.checked_add_signed(chrono::Duration::days(n)),
-            'w' => d.checked_add_signed(chrono::Duration::days(n * 7)),
+            'd' => d.checked_add_signed(chrono::Duration::try_days(n)?),
+            'w' => d.checked_add_signed(chrono::Duration::try_days(n.checked_mul(7)?)?),
             'm' => months(n),
-            'y' => months(n * 12),
+            'y' => months(n.checked_mul(12)?),
             _ => None,
         }
     };
@@ -394,6 +439,42 @@ mod tests {
 
     fn v(q: &str) -> String {
         eval(q).unwrap_or_else(|| panic!("{q:?} must evaluate")).value
+    }
+
+    #[test]
+    fn small_results_are_not_zero() {
+        assert_eq!(v("1/10000000"), "0.0000001");
+        assert_eq!(v("-1/10000000"), "-0.0000001");
+        assert_eq!(v("0.0000004 * 2"), "0.0000008");
+        assert_eq!(v("100 b to gb"), "0.0000000931323 GB");
+        assert_eq!(v("1 b to tb"), "0.000000000000909495 TB");
+        assert_eq!(v("0.1+0.2-0.3"), "0");
+        for noise in [
+            "0.3-0.2-0.1",
+            "100000.1-100000-0.1",
+            "1000000.1-1000000-0.1",
+            "(0.1+0.2-0.3)*1000000",
+            "(100000.1-100000)*10-1",
+            "(1000.1-1000)*1000-100",
+            "(1.1^2-1.21)*1000",
+            "0+0",
+            "1000000-1000000.0000000005",
+        ] {
+            assert_eq!(v(noise), "0", "{noise}");
+        }
+        assert_eq!(v("1000000.0001-1000000"), "0.0001");
+        assert_eq!(v("(1000000000000-999999999999)*0+0.0001"), "0.0001");
+        assert_eq!(v("1/10^14"), "0.00000000000001");
+        assert_eq!(v("1/10^300"), "0");
+        assert_eq!(v("-17.7777777778 c to f"), "0 °F");
+    }
+
+    #[test]
+    fn absurd_date_offsets_are_not_a_crash_or_a_wrong_date() {
+        eval("2026-10-01 + 200000000000");
+        eval("2026-10-01 + 9223372036854775807w");
+        eval("2026-10-01 + 9223372036854775807y");
+        assert_eq!(eval("2026-10-01 + 4294967297 months"), None);
     }
 
     #[test]

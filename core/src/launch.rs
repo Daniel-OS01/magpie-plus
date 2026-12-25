@@ -19,13 +19,14 @@ pub struct Launch {
     /// Windows: give a console program its own window
     pub new_console: bool,
     /// Windows, with `shell_open`: the shell's verb, "open" unless asked
-    /// otherwise; "edit" falls back to "open" for a type that has no edit
+    /// otherwise; "edit" falls back to "open" for a type that has no edit,
+    /// and "" is the type's own default, what a double click does
     pub verb: &'static str,
 }
 
 impl std::fmt::Display for Launch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.verb != "open" {
+        if !matches!(self.verb, "open" | "") {
             write!(f, "{} ", self.verb)?;
         }
         write!(f, "{}", self.program)?;
@@ -167,17 +168,59 @@ pub fn default_edit(path: &Path) -> Launch {
     }
 }
 
-/// Start what [`terminal_at`], [`editor_with`] or [`default_edit`] planned.
+/// An app from the app list, opened by the Windows shell as a double click
+/// would: it resolves a shortcut (with its arguments and folder) and a Store
+/// app. The target is handed over whole, never read as a command line.
+pub fn app_with_shell(target: &str) -> Launch {
+    // the app list joins Start Menu paths with "/", which the shell's parser
+    // does not take; a Store app's name is no path
+    let target = if target.starts_with("shell:") { target.to_string() } else { target.replace('/', "\\") };
+    let mut l = Launch::new(&target, &[]);
+    l.shell_open = true;
+    l.verb = "";
+    l
+}
+
+/// Where a PowerShell script finds the path it works on.
+const PATH_VAR: &str = "MAGPIE_PATH";
+
+/// A fixed PowerShell script working on `path`, without a console window.
+/// The path travels in the environment, so no character in it is read as
+/// PowerShell; a script must take it from `$env:MAGPIE_PATH`.
+fn powershell_on(script: &'static str, path: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-Command", script]).env(PATH_VAR, path);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
+/// Windows: put the file itself on the clipboard.
+pub fn copy_file_command(path: &str) -> std::process::Command {
+    powershell_on("Set-Clipboard -LiteralPath $env:MAGPIE_PATH", path)
+}
+
+/// Windows: start a program elevated.
+pub fn run_as_admin_command(target: &str) -> std::process::Command {
+    powershell_on("Start-Process -Verb RunAs -FilePath $env:MAGPIE_PATH", target)
+}
+
+/// Start what one of the functions above planned.
 pub fn run(l: &Launch) -> Result<()> {
     #[cfg(target_os = "windows")]
     if l.shell_open {
-        use windows::core::HSTRING;
+        use windows::core::{HSTRING, PCWSTR};
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         // one path per argument; Windows paths cannot contain a quote
         let params = l.args.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(" ");
         let exec = |verb: &str| unsafe {
-            ShellExecuteW(None, &HSTRING::from(verb), &HSTRING::from(l.program.as_str()), &HSTRING::from(params.as_str()), None, SW_SHOWNORMAL).0 as isize
+            let name = HSTRING::from(verb);
+            let verb = if verb.is_empty() { PCWSTR::null() } else { PCWSTR(name.as_ptr()) };
+            ShellExecuteW(None, verb, &HSTRING::from(l.program.as_str()), &HSTRING::from(params.as_str()), None, SW_SHOWNORMAL).0 as isize
         };
         let mut r = exec(l.verb);
         // SE_ERR_NOASSOC (31): nothing is registered for that verb, as with
@@ -263,6 +306,79 @@ mod tests {
                 assert!(headless_linux_ok, "{e}");
             }
         }
+    }
+
+    /// Names Windows allows whose characters mean something to a shell.
+    const ODD_NAMES: [&str; 6] = [
+        r"C:\apps\it's.txt",
+        "C:\\apps\\it\u{2018}s\u{2019} \u{201a}\u{201b}.txt",
+        "C:\\apps\\\u{201c}a\u{201d}\u{201e}.txt",
+        r"C:\apps\a&b.lnk",
+        r"C:\apps\100%PATH%.lnk",
+        r"C:\apps\a;b $(c) `d.txt",
+    ];
+
+    #[test]
+    fn powershell_gets_the_path_as_data() {
+        let make: [fn(&str) -> std::process::Command; 2] = [copy_file_command, run_as_admin_command];
+        for command in make {
+            let args = |c: &std::process::Command| c.get_args().map(|a| a.to_os_string()).collect::<Vec<_>>();
+            let plain = args(&command("plain"));
+            assert!(plain.last().unwrap().to_string_lossy().contains(&format!("$env:{PATH_VAR}")));
+            for name in ODD_NAMES {
+                let cmd = command(name);
+                assert_eq!(cmd.get_program(), "powershell");
+                assert_eq!(args(&cmd), plain, "the script changed with {name}");
+                assert_eq!(cmd.get_envs().collect::<Vec<_>>(), [(PATH_VAR.as_ref(), Some(name.as_ref()))]);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_real_powershell_reads_the_path_unchanged() {
+        for name in ODD_NAMES {
+            // as UTF-16 numbers: the console code page cannot carry every name
+            let out = powershell_on("[int[]][char[]]$env:MAGPIE_PATH -join ','", name).output().unwrap();
+            let want = name.encode_utf16().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want, "{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+    #[test]
+    fn an_app_is_opened_by_the_shell_not_by_cmd() {
+        for target in ODD_NAMES.into_iter().chain([r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"]) {
+            let l = app_with_shell(target);
+            assert!(l.shell_open);
+            assert_eq!(l.program, target);
+            assert!(l.args.is_empty());
+            assert_eq!(l.verb, "", "the default action, as with a double click");
+        }
+        assert_eq!(app_with_shell(r"C:\Data\Microsoft/Windows/a.lnk").program, r"C:\Data\Microsoft\Windows\a.lnk");
+    }
+
+    /// The whole way, as the app list does it: a shortcut with arguments and
+    /// a start folder, an awkward name, and "/" in its path.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_shortcut_starts_with_its_arguments_and_folder() {
+        let dir = std::env::temp_dir().join(format!("magpie-shortcut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "it's & 100%PATH% app.lnk";
+        let make = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:MAGPIE_PATH); \
+                    $s.TargetPath = $env:ComSpec; $s.Arguments = '/c echo started> out.txt'; \
+                    $s.WorkingDirectory = (Split-Path $env:MAGPIE_PATH); $s.WindowStyle = 7; $s.Save()";
+        let plain = dir.join("plain.lnk");
+        let made = powershell_on(make, &plain.to_string_lossy()).output().unwrap();
+        assert!(plain.exists(), "{}", String::from_utf8_lossy(&made.stderr));
+        std::fs::rename(&plain, dir.join(name)).unwrap();
+        crate::apps::launch_app(&format!("{}/{name}", dir.display())).unwrap();
+        let started = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::fs::read_to_string(dir.join("out.txt")).is_ok_and(|s| s.trim() == "started")
+        });
+        assert!(started, "the shortcut did not run in its folder");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
