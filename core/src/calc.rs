@@ -78,12 +78,25 @@ fn reads_as_identifier(q: &str) -> bool {
     groups.len() >= 3 || groups.iter().any(|g| g.len() > 1 && g.starts_with('0'))
 }
 
+/// Below this, `{:.6}` drops digits and six significant ones are kept instead.
+const SMALL: f64 = 0.001;
+
+fn significant6(v: f64) -> String {
+    let decimals = (5 - v.abs().log10().floor() as i32) as usize;
+    let s = format!("{v:.decimals$}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 fn fmt_num(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e15 {
+    // at or under 1e-12 it is float noise (0.1+0.2-0.3), shown as 0
+    if v.abs() < SMALL && v.abs() > 1e-12 {
+        significant6(v)
+    } else if v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{}", v as i64)
     } else {
         let s = format!("{v:.6}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        if s == "-0" { "0" } else { s }.to_string()
     }
 }
 
@@ -249,12 +262,15 @@ fn eval_conversion(q: &str) -> Option<CalcResult> {
             _ => n,
         };
         let unit = if to_c { "°C" } else { "°F" };
-        return Some(CalcResult { value: format!("{} {unit}", fmt_num(round6(v))), alt: None });
+        let v = if v.abs() < SMALL { v } else { round6(v) };
+        return Some(CalcResult { value: format!("{} {unit}", fmt_num(v)), alt: None });
     }
     for table in [DATA, LENGTH, MASS] {
         if let (Some((_, ff)), Some((tn, tf))) = (find_unit(table, from_txt), find_unit(table, to_txt)) {
-            let v = round6(n * ff / tf);
-            return Some(CalcResult { value: format!("{} {tn}", fmt_num(v)), alt: None });
+            let v = n * ff / tf;
+            // no subtraction here, so a tiny result is real and never noise
+            let num = if v != 0.0 && v.abs() < SMALL { significant6(v) } else { fmt_num(round6(v)) };
+            return Some(CalcResult { value: format!("{num} {tn}"), alt: None });
         }
     }
     None
@@ -309,16 +325,16 @@ fn eval_date(q: &str) -> Option<CalcResult> {
         let n = n * sign;
         let months = |m: i64| {
             if m >= 0 {
-                d.checked_add_months(chrono::Months::new(m as u32))
+                d.checked_add_months(chrono::Months::new(u32::try_from(m).ok()?))
             } else {
-                d.checked_sub_months(chrono::Months::new((-m) as u32))
+                d.checked_sub_months(chrono::Months::new(u32::try_from(-m).ok()?))
             }
         };
         match u {
-            'd' => d.checked_add_signed(chrono::Duration::days(n)),
-            'w' => d.checked_add_signed(chrono::Duration::days(n * 7)),
+            'd' => d.checked_add_signed(chrono::Duration::try_days(n)?),
+            'w' => d.checked_add_signed(chrono::Duration::try_days(n.checked_mul(7)?)?),
             'm' => months(n),
-            'y' => months(n * 12),
+            'y' => months(n.checked_mul(12)?),
             _ => None,
         }
     };
@@ -394,6 +410,25 @@ mod tests {
 
     fn v(q: &str) -> String {
         eval(q).unwrap_or_else(|| panic!("{q:?} must evaluate")).value
+    }
+
+    #[test]
+    fn small_results_are_not_zero() {
+        assert_eq!(v("1/10000000"), "0.0000001");
+        assert_eq!(v("-1/10000000"), "-0.0000001");
+        assert_eq!(v("0.0000004 * 2"), "0.0000008");
+        assert_eq!(v("100 b to gb"), "0.0000000931323 GB");
+        assert_eq!(v("1 b to tb"), "0.000000000000909495 TB");
+        assert_eq!(v("0.1+0.2-0.3"), "0");
+        assert_eq!(v("0.3-0.2-0.1"), "0");
+    }
+
+    #[test]
+    fn absurd_date_offsets_are_not_a_crash_or_a_wrong_date() {
+        eval("2026-10-01 + 200000000000");
+        eval("2026-10-01 + 9223372036854775807w");
+        eval("2026-10-01 + 9223372036854775807y");
+        assert_eq!(eval("2026-10-01 + 4294967297 months"), None);
     }
 
     #[test]
