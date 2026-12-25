@@ -832,7 +832,8 @@ fn is_text_ext(path: &Path) -> bool {
 }
 
 /// Read the whole file (bounded by the configured cap); reject binary (NUL in
-/// the sniff window); cap chars per the configured limit.
+/// the sniff window, unless a UTF-16 byte order mark explains it); cap chars
+/// per the configured limit.
 fn read_text_full(path: &Path, limits: Limits) -> Option<String> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
@@ -841,10 +842,23 @@ fn read_text_full(path: &Path, limits: Limits) -> Option<String> {
         .take(limits.file_bytes)
         .read_to_end(&mut buf)
         .ok()?;
-    if buf[..buf.len().min(SNIFF_BYTES)].contains(&0) {
-        return None; // binary
-    }
-    let text = String::from_utf8_lossy(&buf);
+    let text = match encoding_rs::Encoding::for_bom(&buf) {
+        // a UTF-8 mark takes the plain path below
+        Some((utf16, _)) if utf16 != encoding_rs::UTF_8 => {
+            let text = utf16.decode(&buf).0;
+            // UTF-32 LE starts with the same mark and decodes to NULs
+            if text.chars().take(SNIFF_BYTES).any(|c| c == '\0') {
+                return None; // binary
+            }
+            text
+        }
+        _ => {
+            if buf[..buf.len().min(SNIFF_BYTES)].contains(&0) {
+                return None; // binary
+            }
+            String::from_utf8_lossy(&buf)
+        }
+    };
     if text.len() <= limits.char_cap {
         return Some(text.into_owned());
     }
@@ -2676,6 +2690,34 @@ mod tests {
         let slide = r#"<a:p><a:r><a:t>one</a:t></a:r><a:br/><a:r><a:t>two</a:t></a:r><a:br><a:rPr/></a:br><a:r><a:t>three</a:t></a:r></a:p>"#;
         make_zip(&pptx, &[("ppt/slides/slide1.xml", slide)]);
         assert_eq!(extract_office_text(&pptx, CONTENT_CHAR_CAP).as_deref(), Some("one\ntwo\nthree"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf16_text_with_a_bom_is_read() {
+        let dir = std::env::temp_dir().join(format!("magpie-utf16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("out.txt");
+        let limits = Limits { file_bytes: u64::MAX, doc_bytes: u64::MAX, char_cap: usize::MAX };
+        let units: Vec<u16> = "\u{feff}hello שלום".encode_utf16().collect();
+        let le: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let be: Vec<u8> = units.iter().flat_map(|u| u.to_be_bytes()).collect();
+        for bytes in [&le, &be] {
+            std::fs::write(&p, bytes).unwrap();
+            assert_eq!(read_text_full(&p, limits).as_deref(), Some("hello שלום"));
+            // a byte cap inside a unit must not panic
+            let cut = Limits { file_bytes: 5, ..limits };
+            assert_eq!(read_text_full(&p, cut).as_deref(), Some("h\u{fffd}"));
+        }
+
+        // a UTF-8 mark is kept, as before
+        std::fs::write(&p, "\u{feff}hello").unwrap();
+        assert_eq!(read_text_full(&p, limits).as_deref(), Some("\u{feff}hello"));
+        // NULs without a UTF-16 mark, and UTF-32 LE, stay binary
+        for bytes in [&b"h\0i\0"[..], &b"\xff\xfe\0\0h\0\0\0"[..]] {
+            std::fs::write(&p, bytes).unwrap();
+            assert!(read_text_full(&p, limits).is_none());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
