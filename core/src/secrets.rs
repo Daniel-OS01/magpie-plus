@@ -46,7 +46,7 @@ fn assignments() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(concat!(
-            r#"(?i)(?:\b[\w\-]*?(?:password|passwd|pwd|secret|token|api_?key|apikey|access_?key)|密码|口令|סיסמה|סיסמא|סיסמת|סיסמתי|קוד גישה)"#,
+            r#"(?i)(?:\b[\w\-]*?(?:password|passwd|pwd|secret|token|api_?key|apikey|access_?key)|密码|口令|סיסמה|סיסמא|סיסמת|סיסמתי|קוד ה?גישה)"#,
             r#"["']?[ \t]*[:=：][ \t]*["']?([^\s"',;]+)"#
         ))
         .expect("assignment pattern")
@@ -65,10 +65,12 @@ fn private_keys() -> &'static Regex {
 }
 
 /// The password in `scheme://user:password@host`; group 1 is the password.
+/// Quotes, brackets, commas and semicolons end it: in `"http://host:3000",
+/// "me@x.com"` the number is a port.
 fn url_passwords() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s/?#:@]*:([^\s/?#@]+)@").expect("url pattern")
+        Regex::new(r#"\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s/?#:"',;<>(){}\[\]]*:([^\s/?#"',;<>(){}\[\]]+)@"#).expect("url pattern")
     })
 }
 
@@ -272,7 +274,15 @@ mod tests {
             masked("psql postgres://dan:Zx81kk20@db.local:5432/app").unwrap(),
             "psql postgres://dan:Z****0@db.local:5432/app"
         );
-        assert_eq!(masked("see https://host.local:8080/a@b"), None, "a port, not a password");
+        assert_eq!(masked("קוד הגישה: 482913").unwrap(), "קוד הגישה: 4****3");
+        assert_eq!(masked("smtp://me@x.com:Zx81@kk20@mail.local").unwrap(), "smtp://me@x.com:Z****0@mail.local");
+        for port in [
+            "see https://host.local:8080/a@b",
+            r#"{"url":"http://localhost:3000","email":"me@x.com"}"#,
+            "(http://localhost:3000),me@x.com",
+        ] {
+            assert_eq!(masked(port), None, "a port, not a password: {port}");
+        }
     }
 
     #[test]
