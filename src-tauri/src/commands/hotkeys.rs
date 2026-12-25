@@ -26,26 +26,87 @@ pub(crate) fn resolve_selection_hotkey(stored: Option<&str>) -> Option<String> {
 /// (Re)register every global chord: the summon toggle, and optionally the
 /// selection search. One function because the plugin's `unregister_all` is
 /// the only reliable way to drop a stale chord, so both have to be re-added
-/// together whenever either changes.
-pub(crate) fn register_hotkeys(app: &AppHandle, summon: &str, selection: Option<&str>) -> Result<(), String> {
+/// together whenever either changes. Each is registered or fails alone.
+pub(crate) fn register_hotkeys(app: &AppHandle, summon: &str, selection: Option<&str>) -> ChordErrors {
     use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
     let gs = app.global_shortcut();
-    gs.unregister_all().map_err(err_str)?;
-    gs.on_shortcut(summon, |app, _sc, event| {
-        if event.state() == ShortcutState::Pressed {
-            toggle_window(app, "summon key");
+    if let Err(e) = gs.unregister_all() {
+        return ChordErrors { summon: Some(e.to_string()), selection: Some(e.to_string()) };
+    }
+    register_each(summon, selection, |chord, keys| {
+        match chord {
+            Chord::Summon => gs.on_shortcut(keys, |app, _sc, event| {
+                if event.state() == ShortcutState::Pressed {
+                    toggle_window(app, "summon key");
+                }
+            }),
+            Chord::Selection => gs.on_shortcut(keys, |app, _sc, event| {
+                if event.state() == ShortcutState::Pressed {
+                    search_selection(app.clone());
+                }
+            }),
         }
+        .map_err(err_str)
     })
-    .map_err(err_str)?;
-    if let Some(sel) = selection.map(str::trim).filter(|s| !s.is_empty()) {
-        gs.on_shortcut(sel, |app, _sc, event| {
-            if event.state() == ShortcutState::Pressed {
-                search_selection(app.clone());
-            }
-        })
-        .map_err(err_str)?;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Chord {
+    Summon,
+    Selection,
+}
+
+/// Why each chord could not be registered; None when it was, or is unset.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChordErrors {
+    pub(crate) summon: Option<String>,
+    pub(crate) selection: Option<String>,
+}
+
+/// Register both chords through `add`, whatever happens to the other one.
+fn register_each(
+    summon: &str,
+    selection: Option<&str>,
+    mut add: impl FnMut(Chord, &str) -> Result<(), String>,
+) -> ChordErrors {
+    ChordErrors {
+        summon: add(Chord::Summon, summon).err(),
+        selection: selection
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| add(Chord::Selection, s).err()),
+    }
+}
+
+/// Go from the `old` chords (summon, selection) to the `new` ones, where
+/// `changed` is the one the user set. Only its own failure undoes the change;
+/// the other chord may have been taken by another program all along.
+fn change_chord(
+    changed: Chord,
+    old: (&str, Option<&str>),
+    new: (&str, Option<&str>),
+    mut register: impl FnMut(&str, Option<&str>) -> ChordErrors,
+) -> Result<(), String> {
+    let errors = register(new.0, new.1);
+    let (own, other) = match changed {
+        Chord::Summon => (errors.summon, errors.selection),
+        Chord::Selection => (errors.selection, errors.summon),
+    };
+    if let Some(e) = own {
+        // keep the old chord working instead of leaving nothing registered
+        register(old.0, old.1);
+        return Err(e);
+    }
+    if let Some(e) = other {
+        log::warn!("the other global shortcut is unavailable: {e}");
     }
     Ok(())
+}
+
+/// The same keys, however they are written.
+fn same_chord(a: &str, b: &str) -> bool {
+    use tauri_plugin_global_shortcut::Shortcut;
+    a == b || matches!((a.parse::<Shortcut>(), b.parse::<Shortcut>()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Look up whatever is selected in the frontmost app: synthesize the copy
@@ -152,14 +213,19 @@ pub(crate) async fn set_hotkey(
             resolve_selection_hotkey(db::meta_get(&conn, "hotkey_selection").map_err(err_str)?.as_deref()),
         )
     };
-    if let Err(e) = register_hotkeys(&app, &hotkey, selection.as_deref()) {
-        // keep the old chord working instead of leaving nothing registered
-        let _ = register_hotkeys(&app, &previous, selection.as_deref());
-        return Err(format!("cannot register {hotkey:?}: {e}"));
+    // registering it would silently cost the user the selection search
+    if selection.as_deref().is_some_and(|s| same_chord(s, &hotkey)) {
+        return Err("that chord already searches the selection".into());
     }
-    {
-        let conn = state.db.lock().await;
-        db::meta_set(&conn, "hotkey", &hotkey).map_err(err_str)?;
+    let selection = selection.as_deref();
+    change_chord(Chord::Summon, (&previous, selection), (&hotkey, selection), |summon, selection| {
+        register_hotkeys(&app, summon, selection)
+    })
+    .map_err(|e| format!("cannot register {hotkey:?}: {e}"))?;
+    let saved = db::meta_set(&*state.db.lock().await, "hotkey", &hotkey);
+    if let Err(e) = saved {
+        register_hotkeys(&app, &previous, selection); // as stored
+        return Err(err_str(e));
     }
     // on Wayland the desktop holds the key: rebind it there too, before
     // returning, so Settings reads the new state
@@ -189,16 +255,19 @@ pub(crate) async fn set_selection_hotkey(
             resolve_selection_hotkey(db::meta_get(&conn, "hotkey_selection").map_err(err_str)?.as_deref()),
         )
     };
-    if hotkey == summon {
+    if same_chord(&hotkey, &summon) {
         return Err("that chord already summons the palette".into());
     }
     let wanted = (!hotkey.is_empty()).then_some(hotkey.as_str());
-    if let Err(e) = register_hotkeys(&app, &summon, wanted) {
-        let _ = register_hotkeys(&app, &summon, previous.as_deref());
-        return Err(format!("cannot register {hotkey:?}: {e}"));
+    change_chord(Chord::Selection, (&summon, previous.as_deref()), (&summon, wanted), |summon, selection| {
+        register_hotkeys(&app, summon, selection)
+    })
+    .map_err(|e| format!("cannot register {hotkey:?}: {e}"))?;
+    let saved = db::meta_set(&*state.db.lock().await, "hotkey_selection", &hotkey);
+    if let Err(e) = saved {
+        register_hotkeys(&app, &summon, previous.as_deref()); // as stored
+        return Err(err_str(e));
     }
-    let conn = state.db.lock().await;
-    db::meta_set(&conn, "hotkey_selection", &hotkey).map_err(err_str)?;
     Ok(())
 }
 
@@ -234,7 +303,72 @@ pub(crate) fn mod_chord_now(letter: char) -> Result<()> {
 
 #[cfg(test)]
 mod hotkey_tests {
-    use super::{resolve_selection_hotkey, DEFAULT_SELECTION_HOTKEY};
+    use super::{
+        change_chord, register_each, resolve_selection_hotkey, same_chord, Chord, ChordErrors, DEFAULT_SELECTION_HOTKEY,
+    };
+
+    /// The system's shortcuts: `taken` belong to other programs, `held` are ours.
+    struct Keys {
+        taken: Vec<&'static str>,
+        held: Vec<(Chord, String)>,
+    }
+
+    impl Keys {
+        fn register(&mut self, summon: &str, selection: Option<&str>) -> ChordErrors {
+            self.held.clear();
+            register_each(summon, selection, |chord, keys| {
+                if self.taken.contains(&keys) {
+                    return Err(format!("{keys} is taken"));
+                }
+                self.held.push((chord, keys.to_string()));
+                Ok(())
+            })
+        }
+    }
+
+    fn held(chords: &[(Chord, &str)]) -> Vec<(Chord, String)> {
+        chords.iter().map(|(c, k)| (*c, k.to_string())).collect()
+    }
+
+    #[test]
+    fn a_taken_chord_fails_alone() {
+        let mut keys = Keys { taken: vec!["A"], held: vec![] };
+        let errors = keys.register("A", Some("B"));
+        assert_eq!(errors, ChordErrors { summon: Some("A is taken".into()), selection: None });
+        assert_eq!(keys.held, held(&[(Chord::Selection, "B")]));
+        let errors = keys.register("B", Some("A"));
+        assert_eq!(errors, ChordErrors { summon: None, selection: Some("A is taken".into()) });
+        assert_eq!(keys.held, held(&[(Chord::Summon, "B")]));
+    }
+
+    #[test]
+    fn changing_a_chord_works_while_the_other_is_taken() {
+        let mut keys = Keys { taken: vec!["A"], held: vec![] };
+        change_chord(Chord::Selection, ("A", Some("B")), ("A", Some("C")), |s, l| keys.register(s, l)).unwrap();
+        assert_eq!(keys.held, held(&[(Chord::Selection, "C")]));
+        change_chord(Chord::Summon, ("B", Some("A")), ("C", Some("A")), |s, l| keys.register(s, l)).unwrap();
+        assert_eq!(keys.held, held(&[(Chord::Summon, "C")]));
+        change_chord(Chord::Selection, ("A", Some("B")), ("A", None), |s, l| keys.register(s, l)).unwrap();
+        assert!(keys.held.is_empty(), "removing the selection chord works too");
+    }
+
+    #[test]
+    fn a_change_whose_own_chord_is_taken_restores_the_old_ones() {
+        let mut keys = Keys { taken: vec!["X"], held: vec![] };
+        let err = change_chord(Chord::Summon, ("A", Some("B")), ("X", Some("B")), |s, l| keys.register(s, l));
+        assert_eq!(err, Err("X is taken".into()));
+        assert_eq!(keys.held, held(&[(Chord::Summon, "A"), (Chord::Selection, "B")]));
+        let err = change_chord(Chord::Selection, ("A", Some("B")), ("A", Some("X")), |s, l| keys.register(s, l));
+        assert_eq!(err, Err("X is taken".into()));
+        assert_eq!(keys.held, held(&[(Chord::Summon, "A"), (Chord::Selection, "B")]));
+    }
+
+    #[test]
+    fn the_same_keys_written_differently_are_one_chord() {
+        assert!(same_chord("Ctrl+Alt+Space", "alt+control+space"));
+        assert!(!same_chord("Ctrl+Alt+Space", "Alt+Space"));
+        assert!(!same_chord("", "Alt+Space"));
+    }
 
     #[test]
     fn selection_chord_is_on_by_default_off_when_removed_custom_when_set() {

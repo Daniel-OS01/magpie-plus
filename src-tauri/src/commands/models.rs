@@ -10,15 +10,32 @@ pub(crate) async fn set_hf_endpoint(
     state: State<'_, AppState>,
     endpoint: String,
 ) -> Result<(), String> {
-    let endpoint = endpoint.trim().trim_end_matches('/').to_string();
-    if !endpoint.starts_with("https://") {
-        return Err("endpoint must be an https:// URL".into());
-    }
+    let endpoint = checked_hf_endpoint(&endpoint)?;
     {
         let conn = state.db.lock().await;
         db::meta_set(&conn, "hf_endpoint", &endpoint).map_err(err_str)?;
     }
-    std::env::set_var("HF_ENDPOINT", &endpoint);
+    apply_hf_endpoint(&app, &endpoint);
+    Ok(())
+}
+
+/// The endpoint as it is stored, or why it cannot be one.
+pub(crate) fn checked_hf_endpoint(endpoint: &str) -> Result<String, String> {
+    let endpoint = endpoint.trim().trim_end_matches('/');
+    if !endpoint.starts_with("https://") {
+        return Err("endpoint must be an https:// URL".into());
+    }
+    Ok(endpoint.to_string())
+}
+
+/// Download from `endpoint` from now on (empty: the default one).
+pub(crate) fn apply_hf_endpoint(app: &AppHandle, endpoint: &str) {
+    let state = app.state::<AppState>();
+    if endpoint.is_empty() {
+        std::env::remove_var("HF_ENDPOINT");
+    } else {
+        std::env::set_var("HF_ENDPOINT", endpoint);
+    }
     // retry model init unless the model is already usable. If an init is
     // still running (e.g. wedged against the old endpoint), the spawn guard
     // skips and the reinit flag queues one fresh attempt for when it ends.
@@ -31,9 +48,8 @@ pub(crate) async fn set_hf_endpoint(
     let image = state.siglip_status.lock().unwrap().clone();
     if image != "ready" && image != IMAGE_MODEL_IDLE {
         state.siglip_reinit.store(true, Ordering::SeqCst);
-        spawn_siglip_init(app);
+        spawn_siglip_init(app.clone());
     }
-    Ok(())
 }
 
 /// Set by a local user action only. Settings imports cannot select a program.

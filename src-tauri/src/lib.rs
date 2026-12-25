@@ -114,6 +114,9 @@ struct AppState {
     clip_thread_alive: Arc<AtomicBool>,
     /// The MCP server for AI assistants while it runs (see `mcp`).
     mcp: Arc<StdMutex<Option<mcp::Server>>>,
+    /// Counts starts and stops, changed with `mcp` locked: a server that
+    /// finishes binding after a later one of either is dropped.
+    mcp_generation: Arc<AtomicU64>,
     /// "" (off) / "starting" / "listening" / "failed: <why>".
     mcp_status: Arc<StdMutex<String>>,
     /// The file watcher over the indexed folders while it runs (see `watch`);
@@ -535,12 +538,24 @@ mod handoff_log_tests {
 mod search_cancel_tests {
     use super::take_search_conn;
     use magpie_core::db;
-    use std::sync::atomic::AtomicU64;
+    use magpie_core::rusqlite::functions::FunctionFlags;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     use tokio::sync::Mutex as AsyncMutex;
 
     const ENDLESS: &str =
-        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c";
+        "WITH RECURSIVE c(x) AS (SELECT started() UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c";
+
+    /// Wait for what another task does, however late a busy machine runs it.
+    /// Blocks the test's own thread, no worker, and needs no tokio timer: those
+    /// can stand still while a query blocks the worker that drives them.
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while !done() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(30), "never happened: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
 
     /// The scenario from the report: an expensive stale query (the lone "v"
     /// of a retyped "vscode") is holding the connection when the next search
@@ -552,16 +567,24 @@ mod search_cancel_tests {
         let interrupt = Arc::new(db.try_lock().unwrap().get_interrupt_handle());
         let gen = Arc::new(AtomicU64::new(0));
 
-        let (db2, int2, gen2) = (db.clone(), interrupt.clone(), gen.clone());
+        let running = Arc::new(AtomicBool::new(false));
+
+        let (db2, int2, gen2, running2) = (db.clone(), interrupt.clone(), gen.clone(), running.clone());
         let stale = tokio::spawn(async move {
             let conn = take_search_conn(&db2, &int2, &gen2)
                 .await
                 .expect("first ticket runs");
+            conn.create_scalar_function("started", 0, FunctionFlags::SQLITE_UTF8, move |_| {
+                running2.store(true, Ordering::SeqCst);
+                Ok(1)
+            })
+            .unwrap();
             let r: Result<i64, _> = conn.query_row(ENDLESS, [], |row| row.get(0));
             r.is_err() // the endless query can only end by being interrupted
         });
-        // let the stale query actually start spinning on the connection
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        // the stale query really spins on the connection: an interrupt that
+        // comes before it would not stop it
+        until("the stale query starts", || running.load(Ordering::SeqCst));
 
         let started = std::time::Instant::now();
         let conn = take_search_conn(&db, &interrupt, &gen)
@@ -594,7 +617,7 @@ mod search_cancel_tests {
                 if let Some(conn) = take_search_conn(&db, &int, &gen).await {
                     // a short real query, so interrupts have something to hit
                     let _: Result<i64, _> = conn.query_row("SELECT 1", [], |r| r.get(0));
-                    ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ran.fetch_add(1, Ordering::SeqCst);
                     return Some(i);
                 }
                 None
@@ -610,9 +633,9 @@ mod search_cancel_tests {
                 winners.push(i);
             }
         }
-        assert_eq!(gen.load(std::sync::atomic::Ordering::SeqCst), 100, "every ticket was issued");
+        assert_eq!(gen.load(Ordering::SeqCst), 100, "every ticket was issued");
         assert!(!winners.is_empty(), "at least one search ran");
-        assert_eq!(winners.len() as u64, ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(winners.len() as u64, ran.load(Ordering::SeqCst));
         // the connection is still healthy afterwards
         let v: i64 = db.lock().await.query_row("SELECT 2", [], |r| r.get(0)).unwrap();
         assert_eq!(v, 2);
@@ -632,13 +655,13 @@ mod search_cancel_tests {
         let older = tokio::spawn(async move {
             take_search_conn(&db2, &int2, &gen2).await.is_none()
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        until("the older ticket", || gen.load(Ordering::SeqCst) == 1);
         let (db3, int3, gen3) = (db.clone(), interrupt.clone(), gen.clone());
         let newer = tokio::spawn(async move {
             take_search_conn(&db3, &int3, &gen3).await.is_some()
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        drop(guard); // tokio's mutex is fair: the older ticket wakes first
+        until("the newer ticket", || gen.load(Ordering::SeqCst) == 2);
+        drop(guard);
 
         assert!(older.await.unwrap(), "the overtaken ticket must bail");
         assert!(newer.await.unwrap(), "the newest ticket must get the connection");
@@ -1352,6 +1375,7 @@ pub fn run() {
                 clip_watch: Arc::new(AtomicBool::new(clipboard_enabled)),
                 clip_thread_alive: Arc::new(AtomicBool::new(false)),
                 mcp: Arc::new(StdMutex::new(None)),
+                mcp_generation: Arc::new(AtomicU64::new(0)),
                 mcp_status: Arc::new(StdMutex::new(String::new())),
                 watcher: Arc::new(StdMutex::new(None)),
                 pending: Arc::new(StdMutex::new(watch::Pending::default())),
@@ -1449,13 +1473,12 @@ pub fn run() {
                     resolve_selection_hotkey(get("hotkey_selection").as_deref()),
                 )
             };
-            if let Err(e) = register_hotkeys(app.handle(), &hotkey, selection.as_deref()) {
+            let errors = register_hotkeys(app.handle(), &hotkey, selection.as_deref());
+            if let Some(e) = errors.summon {
                 log::warn!("global shortcut {hotkey} unavailable: {e}");
-                // the selection chord may be the one that failed; keep the
-                // summon chord alive on its own rather than losing both
-                if selection.is_some() {
-                    let _ = register_hotkeys(app.handle(), &hotkey, None);
-                }
+            }
+            if let (Some(chord), Some(e)) = (&selection, errors.selection) {
+                log::warn!("selection shortcut {chord} unavailable: {e}");
             }
             // on a Wayland desktop the key is the desktop's to bind (#15):
             // through its own IPC where it has one; it runs tools, so not

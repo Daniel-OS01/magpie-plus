@@ -509,9 +509,13 @@ fn migrate_steps(conn: &Connection) -> Result<()> {
     migrate_vector_namespaces(conn)?;
     migrate_legacy_text_model(conn)?;
     file_upkeep(conn)?;
-    // Retry failures from the extension-only decoder once. Successful
-    // embeddings and existing OCR content remain valid.
-    if meta_get(conn, "image_header_retry")?.is_none() {
+    // Retry failed images once after each decoder fix: formats read from the
+    // header, then PNGs too large to decode whole. Successful embeddings and
+    // existing OCR content remain valid.
+    for fix in ["image_header_retry", "large_png_retry"] {
+        if meta_get(conn, fix)?.is_some() {
+            continue;
+        }
         for ext in crate::files::IMAGE_EXTS {
             conn.execute(
                 "UPDATE files SET thumb_revision = 0, ocr_attempt_revision = NULL
@@ -520,7 +524,7 @@ fn migrate_steps(conn: &Connection) -> Result<()> {
             )?;
         }
         conn.execute("DELETE FROM image_embeddings WHERE dim = 0", [])?;
-        meta_set(conn, "image_header_retry", "1")?;
+        meta_set(conn, fix, "1")?;
     }
     Ok(())
 }
@@ -971,6 +975,18 @@ pub fn upsert_repo(conn: &Connection, repo: &Repo) -> Result<()> {
     Ok(())
 }
 
+/// Start the star index over from `repos`: READMEs, ETags and vectors go with
+/// the old rows. One transaction, so a failure leaves the old index.
+pub fn replace_repos<'a>(conn: &mut Connection, repos: impl Iterator<Item = &'a Repo>) -> Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute("DELETE FROM repos", [])?; // chunks and FTS rows follow (cascade, trigger)
+    for repo in repos {
+        upsert_repo(&tx, repo)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Delete repos whose id is NOT in `keep` (unstarred). Returns number removed.
 pub fn delete_repos_not_in(conn: &mut Connection, keep: &[i64]) -> Result<usize> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1286,6 +1302,39 @@ mod tests {
         conn.execute("INSERT INTO image_embeddings VALUES (1, 'failed', 'h', 0, x'')", []).unwrap();
         migrate(&conn).unwrap();
         assert_eq!(count(), 2);
+    }
+
+    #[test]
+    fn images_that_failed_before_large_pngs_decoded_are_retried_once() {
+        let conn = open_in_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders(id, path) VALUES (1, '/w');
+             INSERT INTO files(id, folder_id, path, name, ext, size, mtime, thumb, thumb_revision, ocr_attempt_revision)
+             VALUES (1, 1, '/w/large.png', 'large.png', 'png', 1, 1, NULL, 1, 'v'),
+                    (2, 1, '/w/fine.png', 'fine.png', 'png', 1, 1, x'00', 1, 'v');
+             INSERT INTO image_embeddings VALUES (1, 'm', 'h', 0, x''), (2, 'm', 'h', 1, x'0000803f');
+             DELETE FROM meta WHERE key = 'large_png_retry';",
+        ).unwrap();
+        // files waiting for a thumbnail, for OCR and for an embedding
+        let pending = || -> (Option<i64>, Option<i64>, Option<i64>) {
+            conn.query_row(
+                "SELECT (SELECT max(id) FROM files WHERE thumb_revision = 0),
+                        (SELECT max(id) FROM files WHERE ocr_attempt_revision IS NULL),
+                        (SELECT max(id) FROM files WHERE id NOT IN (SELECT file_id FROM image_embeddings))",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap()
+        };
+        assert_eq!(pending(), (None, None, None));
+        migrate(&conn).unwrap();
+        assert_eq!(pending(), (Some(1), Some(1), Some(1)), "only the image that failed");
+        // it fails again: a later start leaves it alone
+        conn.execute_batch(
+            "UPDATE files SET thumb_revision = 1, ocr_attempt_revision = 'v';
+             INSERT INTO image_embeddings VALUES (1, 'm', 'h', 0, x'');",
+        ).unwrap();
+        migrate(&conn).unwrap();
+        assert_eq!(pending(), (None, None, None));
     }
 
     #[test]

@@ -319,6 +319,10 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     pub fn of(src: &Path) -> Result<Self> {
+        Self::copied_with(src, |from, to| std::fs::copy(from, to))
+    }
+
+    fn copied_with(src: &Path, copy: impl Fn(&Path, &Path) -> std::io::Result<u64>) -> Result<Self> {
         static N: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "magpie-{}-{}-{}.sqlite",
@@ -327,11 +331,21 @@ impl Snapshot {
             src.file_name().and_then(|n| n.to_str()).unwrap_or("db")
         ));
         let snap = Snapshot { path };
-        std::fs::copy(src, &snap.path)?;
         let wal = sidecar(src, "-wal");
-        if wal.is_file() {
-            // best effort: without it the copy is older, not broken
-            let _ = std::fs::copy(&wal, sidecar(&snap.path, "-wal"));
+        let had_log = wal.is_file();
+        copy(src, &snap.path)?;
+        match copy(&wal, &sidecar(&snap.path, "-wal")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // the browser closed meanwhile, and put it into the main file
+                if had_log {
+                    copy(src, &snap.path)?;
+                }
+            }
+            // without it the copy is older, and what only the log has would
+            // count as deleted
+            copied => {
+                copied?;
+            }
         }
         Ok(snap)
     }
@@ -351,6 +365,18 @@ impl Drop for Snapshot {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// Why a store could not be read, fit for the log: SQLite's own message can
+/// name the file, so only the kind of failure is kept.
+pub(crate) fn failure_kind(e: &anyhow::Error) -> String {
+    if let Some(io) = e.downcast_ref::<std::io::Error>() {
+        return format!("{:?}, os error {:?}", io.kind(), io.raw_os_error());
+    }
+    if let Some(db) = e.downcast_ref::<rusqlite::Error>() {
+        return format!("database error {:?}", db.sqlite_error_code());
+    }
+    "malformed file".into()
 }
 
 fn sidecar(db: &Path, suffix: &str) -> PathBuf {
@@ -587,6 +613,48 @@ mod tests {
         }
         assert!(!path.exists() && !sidecar(&path, "-wal").exists() && !sidecar(&path, "-shm").exists(), "cleaned up");
         drop(live);
+    }
+
+    #[test]
+    fn a_browser_that_closes_during_the_copy_is_copied_again() {
+        let t = Tree::new("wal-gone");
+        let db = t.p("places.sqlite");
+        std::fs::write(&db, "without the log").unwrap();
+        std::fs::write(sidecar(&db, "-wal"), "log").unwrap();
+        let snap = Snapshot::copied_with(&db, |from, to| {
+            let copied = std::fs::copy(from, to);
+            // the first copy is just done when the browser closes
+            if std::fs::remove_file(sidecar(&db, "-wal")).is_ok() {
+                std::fs::write(&db, "with the log").unwrap();
+            }
+            copied
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&snap.path).unwrap(), "with the log");
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_log_that_cannot_be_copied_is_no_snapshot() {
+        let d = std::env::temp_dir().join(format!("magpie-wal-locked-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (db, wal) = (d.join("places.sqlite"), d.join("places.sqlite-wal"));
+        std::fs::write(&db, "db").unwrap();
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(&wal).unwrap()
+        };
+        // a regular file whose first byte cannot be read, also by root
+        #[cfg(target_os = "linux")]
+        std::os::unix::fs::symlink("/proc/self/mem", &wal).unwrap();
+        assert!(wal.is_file());
+        assert!(Snapshot::of(&db).is_err());
+        #[cfg(windows)]
+        drop(held);
+        std::fs::remove_file(&wal).unwrap();
+        assert!(Snapshot::of(&db).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
