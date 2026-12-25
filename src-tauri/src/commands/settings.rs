@@ -464,3 +464,13 @@ pub(crate) fn set_ui_lang(app: AppHandle, state: State<'_, AppState>, lang: Stri
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    /// The same list decides what an export writes and what an import accepts.
+    #[test]
+    fn a_settings_snapshot_never_carries_credentials() {
+        for key in super::EXPORTABLE_META {
+            assert!(!key.contains("token"), "{key} must stay on this machine");
+        }
+    }
+}
