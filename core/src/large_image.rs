@@ -35,6 +35,11 @@ pub(crate) const LIMITS: Limits = Limits {
 /// Bytes the `png` crate may allocate for one row and for metadata.
 const PNG_BUFFERS: usize = 16 << 20;
 
+/// Bytes one decoded row may take. The `png` crate keeps a few rows in a buffer
+/// that [`PNG_BUFFERS`] does not limit. This still allows 524,288 pixels a row
+/// at the largest pixel size.
+const ROW_BYTES: u64 = 4 << 20;
+
 /// Held while a large image is decoded, so that indexing, OCR and a preview
 /// never pay for two at once.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -78,6 +83,10 @@ fn scaled_png(path: &Path, limits: &Limits) -> ImageResult<DynamicImage> {
             limits.ceiling >> 20
         )));
     }
+    let row_bytes = u64::from(width) * channels as u64 * depth;
+    if row_bytes > ROW_BYTES {
+        return Err(refused(format!("has rows of {} KiB, over the {} KiB limit", row_bytes >> 10, ROW_BYTES >> 10)));
+    }
     // an interlaced file spreads each part of the picture over seven passes,
     // so averaging it would need the whole picture in memory
     if reader.info().interlaced {
@@ -89,6 +98,8 @@ fn scaled_png(path: &Path, limits: &Limits) -> ImageResult<DynamicImage> {
         factor += 1;
     }
     let (out_width, out_height) = (width.div_ceil(factor), height.div_ceil(factor));
+    // Colors are not weighted by alpha, as in `DynamicImage::thumbnail`: callers
+    // drop the alpha, and weighting would turn a transparent white page black.
     let mut sums = vec![0u32; out_width as usize * channels];
     let mut out = Vec::with_capacity(sums.len() * out_height as usize);
     let mut rows = 0u32;
@@ -198,6 +209,19 @@ mod tests {
         // the ceiling counts the 16 KiB it decodes to
         let error = open(&path, &Limits { ceiling: 12 << 10, ..limits }).unwrap_err().to_string();
         assert!(error.contains("ceiling"), "{error}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_png_with_very_long_rows_is_refused_with_the_reason() {
+        let path = std::env::temp_dir().join(format!("magpie-large-wide-{}.png", std::process::id()));
+        let width = ROW_BYTES as u32 + 1;
+        let mut encoder = png::Encoder::new(std::fs::File::create(&path).unwrap(), width, 1);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header().unwrap().write_image_data(&vec![0; width as usize]).unwrap();
+        let error = open(&path, &Limits { ceiling: 1 << 30, ..SMALL }).unwrap_err().to_string();
+        assert!(error.contains("over the 4096 KiB limit"), "{error}");
         std::fs::remove_file(path).unwrap();
     }
 
