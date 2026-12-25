@@ -1,5 +1,5 @@
 import { runConfirmedAction } from "./confirmed-action";
-import { recordedKey, searchByImage, sendClipText, shortcutKey, tabIndex, withoutClips } from "./palette";
+import { recordedKey, scriptResult, searchByImage, sendClipText, shortcutKey, tabIndex, withoutClips } from "./palette";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
@@ -1330,6 +1330,10 @@ export default function App() {
   const [summons, setSummons] = useState(0);
   // set by the first hide or summon, after which the startup read is stale
   const paletteEventSeen = useRef(false);
+  // goes up when the user changes the query, tab or scope, or the palette is
+  // put away. Not searchSeqRef: a background refresh of the same list moves
+  // that too, and would cost a running script its output
+  const viewRef = useRef(0);
   // the note `note …` just kept and the file it went to, shown on its row
   // until the palette goes (saveNote); the timer that puts it away
   const [noteSaved, setNoteSaved] = useState<{ text: string; path: string } | null>(null);
@@ -1348,6 +1352,7 @@ export default function App() {
   // narrowing is never seen.
   const onPaletteHidden = useCallback(() => {
     paletteEventSeen.current = true;
+    ++viewRef.current;
     setPaletteShown(false);
     setPreviewOpen(false);
     setWsNaming(null); // an unnamed new workspace is dropped with the palette
@@ -2180,6 +2185,7 @@ export default function App() {
 
   // live search, debounced; an active image query searches by similarity instead
   useEffect(() => {
+    ++viewRef.current;
     ++searchSeqRef.current;
     setBinCompleted(null);
     setBinNoAccess(false);
@@ -2919,18 +2925,22 @@ export default function App() {
         setNotice(tf("Running {title}…", { title: hit.title }));
       }
       const lastLine = (s: string) => s.trim().split("\n").filter((l) => l.trim()).pop() ?? "";
+      const view = viewRef.current;
       try {
         const out = await invoke<ScriptOutput>("run_script", { path: hit.path, given: hit.given });
         setNotice(null);
-        if (!out.ok && hit.mode !== "fullOutput") {
+        const as = scriptResult(hit.mode, out.ok, view === viewRef.current);
+        if (as === "error") {
           const why = out.timed_out
             ? t("Stopped after a minute")
             : tf("Exited with code {code}", { code: String(out.code ?? "?") });
           const said = lastLine(out.stderr) || lastLine(out.stdout);
           setLastError(`${hit.title}: ${why}${said ? ` · ${said}` : ""}`);
-        } else if (hit.mode === "compact") {
+        } else if (as === "line") {
           setNotice(lastLine(out.stdout) || t("Done"));
-        } else if (hit.mode === "fullOutput") {
+        } else if (as === "done") {
+          setNotice(`${hit.title}: ${t("Done")}`);
+        } else if (as === "output") {
           setScriptOut({ title: hit.title, out });
           setResults([]);
         }

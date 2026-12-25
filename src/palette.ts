@@ -96,3 +96,16 @@ export async function searchByImage<T>(o: {
     if (o.live()) o.fail(e);
   }
 }
+
+/// How a finished script shows. Full output takes the list's place only in
+/// the view it was started from (`sameView`); elsewhere a footer line does.
+export function scriptResult(
+  mode: "fullOutput" | "compact" | "silent",
+  ok: boolean,
+  sameView: boolean,
+): "output" | "error" | "line" | "done" | null {
+  if (mode === "fullOutput" && sameView) return "output";
+  if (!ok) return "error";
+  if (mode === "fullOutput") return "done";
+  return mode === "compact" ? "line" : null;
+}

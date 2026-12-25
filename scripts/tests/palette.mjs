@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { recordedKey, searchByImage, sendClipText, shortcutKey, tabIndex, withoutClips } from "../../src/palette.ts";
+import { recordedKey, scriptResult, searchByImage, sendClipText, shortcutKey, tabIndex, withoutClips } from "../../src/palette.ts";
 
 const press = (key, code, ...mods) => ({
   key,
@@ -103,3 +103,14 @@ assert.deepEqual(await imageRun(notReady), { during: [], list: [], error: "not r
 assert.deepEqual(await imageRun(found, { live: false }), { during: [], list: [], error: null });
 // the same image asked again keeps its rows meanwhile
 assert.deepEqual((await imageRun(found, { again: true })).during, ["text result"]);
+
+// A script's full output replaces the list only if the user is still there.
+assert.equal(scriptResult("fullOutput", true, true), "output");
+assert.equal(scriptResult("fullOutput", false, true), "output");
+assert.equal(scriptResult("fullOutput", true, false), "done");
+assert.equal(scriptResult("fullOutput", false, false), "error");
+for (const same of [true, false]) {
+  assert.equal(scriptResult("compact", true, same), "line");
+  assert.equal(scriptResult("silent", true, same), null);
+  assert.equal(scriptResult("silent", false, same), "error");
+}
