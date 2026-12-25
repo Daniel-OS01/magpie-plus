@@ -19,13 +19,14 @@ pub struct Launch {
     /// Windows: give a console program its own window
     pub new_console: bool,
     /// Windows, with `shell_open`: the shell's verb, "open" unless asked
-    /// otherwise; "edit" falls back to "open" for a type that has no edit
+    /// otherwise; "edit" falls back to "open" for a type that has no edit,
+    /// and "" is the type's own default, what a double click does
     pub verb: &'static str,
 }
 
 impl std::fmt::Display for Launch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.verb != "open" {
+        if !matches!(self.verb, "open" | "") {
             write!(f, "{} ", self.verb)?;
         }
         write!(f, "{}", self.program)?;
@@ -167,6 +168,16 @@ pub fn default_edit(path: &Path) -> Launch {
     }
 }
 
+/// An app from the app list, opened by the Windows shell as a double click
+/// would: it resolves a shortcut (with its arguments and folder) and a Store
+/// app. The target is handed over whole, never read as a command line.
+pub fn app_with_shell(target: &str) -> Launch {
+    let mut l = Launch::new(target, &[]);
+    l.shell_open = true;
+    l.verb = "";
+    l
+}
+
 /// Where a PowerShell script finds the path it works on.
 const PATH_VAR: &str = "MAGPIE_PATH";
 
@@ -198,13 +209,15 @@ pub fn run_as_admin_command(target: &str) -> std::process::Command {
 pub fn run(l: &Launch) -> Result<()> {
     #[cfg(target_os = "windows")]
     if l.shell_open {
-        use windows::core::HSTRING;
+        use windows::core::{HSTRING, PCWSTR};
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         // one path per argument; Windows paths cannot contain a quote
         let params = l.args.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(" ");
         let exec = |verb: &str| unsafe {
-            ShellExecuteW(None, &HSTRING::from(verb), &HSTRING::from(l.program.as_str()), &HSTRING::from(params.as_str()), None, SW_SHOWNORMAL).0 as isize
+            let name = HSTRING::from(verb);
+            let verb = if verb.is_empty() { PCWSTR::null() } else { PCWSTR(name.as_ptr()) };
+            ShellExecuteW(None, verb, &HSTRING::from(l.program.as_str()), &HSTRING::from(params.as_str()), None, SW_SHOWNORMAL).0 as isize
         };
         let mut r = exec(l.verb);
         // SE_ERR_NOASSOC (31): nothing is registered for that verb, as with
@@ -326,6 +339,17 @@ mod tests {
             let out = powershell_on("[int[]][char[]]$env:MAGPIE_PATH -join ','", name).output().unwrap();
             let want = name.encode_utf16().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
             assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want, "{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+    #[test]
+    fn an_app_is_opened_by_the_shell_not_by_cmd() {
+        for target in ODD_NAMES.into_iter().chain([r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"]) {
+            let l = app_with_shell(target);
+            assert!(l.shell_open);
+            assert_eq!(l.program, target);
+            assert!(l.args.is_empty());
+            assert_eq!(l.verb, "", "the default action, as with a double click");
         }
     }
 

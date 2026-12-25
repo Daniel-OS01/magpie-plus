@@ -151,7 +151,9 @@ pub(crate) fn cached_app_icons(state: State<'_, AppState>) -> std::collections::
     state.app_icons.lock().unwrap().clone()
 }
 
-#[tauri::command]
+// async: the shell answers only once the app has started, which can wait on
+// a UAC prompt; off the main thread the palette does not freeze meanwhile
+#[tauri::command(async)]
 pub(crate) fn launch_app(app: AppHandle, target: String) -> Result<(), String> {
     // moved or uninstalled since the last scan (issue #4: an app moved into
     // a folder still listed and would not open): rescan now and say so
