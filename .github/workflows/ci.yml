@@ -28,8 +28,12 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
+      - run: node scripts/tests/confirmed-action.mjs
+      - run: node scripts/tests/format-notice.mjs
+      - run: node scripts/tests/site-calculator.mjs
       - run: node scripts/tests/palette.mjs
       - run: ./scripts/stage-windows-runtime.ps1
+      - run: ./scripts/tests/stage-windows-runtime.ps1
       - shell: pwsh
         run: |
           $env:ORT_DYLIB_PATH = (Resolve-Path src-tauri/lib/windows-x64/onnxruntime.dll).Path
