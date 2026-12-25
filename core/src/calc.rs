@@ -46,15 +46,16 @@ pub fn eval(query: &str) -> Option<CalcResult> {
     if !ok_chars || !has_op {
         return None;
     }
-    let mut p = Parser { s: q.as_bytes(), i: 0, used_base_literal: false, largest: 0.0 };
-    let v = p.expr(0)?;
+    let mut p = Parser { s: q.as_bytes(), i: 0, used_base_literal: false };
+    let Num { v, err } = p.expr(0)?;
     p.skip_ws();
     if p.i != p.s.len() || !v.is_finite() {
         return None;
     }
     let alt = (p.used_base_literal && v.fract() == 0.0 && v.abs() < 9e15)
         .then(|| format!("0x{:X}", v as i64));
-    Some(CalcResult { value: fmt_num(v), alt })
+    let value = if v.abs() < SMALL { small(v, err) } else { fmt_num(v) };
+    Some(CalcResult { value, alt })
 }
 
 /// Digit groups joined by dashes or slashes with no spaces, as in dates
@@ -81,22 +82,60 @@ fn reads_as_identifier(q: &str) -> bool {
 /// Below this, `{:.6}` drops digits and six significant ones are kept instead.
 const SMALL: f64 = 0.001;
 
-fn significant6(v: f64) -> String {
-    let decimals = (5 - v.abs().log10().floor() as i32) as usize;
+/// A value under `SMALL`: six significant digits, but none that `err`, the
+/// rounding error it may carry, makes meaningless (0.1+0.2-0.3 is 0). At or
+/// under 1e-15 there is nothing to read but zeros.
+fn small(v: f64, err: f64) -> String {
+    if v.abs() <= err.max(1e-15) {
+        return "0".into();
+    }
+    let exact = -err.max(1e-300).log10().ceil();
+    let decimals = (5.0 - v.abs().log10().floor()).min(exact).max(0.0) as usize;
     let s = format!("{v:.decimals$}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 fn fmt_num(v: f64) -> String {
-    // at or under 1e-12 there is nothing to read but zeros, shown as 0
-    if v.abs() < SMALL && v.abs() > 1e-12 {
-        significant6(v)
-    } else if v.fract() == 0.0 && v.abs() < 1e15 {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{}", v as i64)
     } else {
         let s = format!("{v:.6}");
-        let s = s.trim_end_matches('0').trim_end_matches('.');
-        if s == "-0" { "0" } else { s }.to_string()
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// A number and a bound on the rounding error it has gathered.
+#[derive(Clone, Copy)]
+struct Num {
+    v: f64,
+    err: f64,
+}
+
+impl Num {
+    /// `v` as computed from operands that already carried `err`.
+    fn new(v: f64, err: f64) -> Self {
+        Self { v, err: err + v.abs() * f64::EPSILON }
+    }
+
+    fn apply(self, op: u8, b: Num) -> Option<Num> {
+        let a = self;
+        Some(match op {
+            b'+' => Num::new(a.v + b.v, a.err + b.err),
+            b'-' => Num::new(a.v - b.v, a.err + b.err),
+            b'*' => Num::new(a.v * b.v, a.v.abs() * b.err + b.v.abs() * a.err),
+            b'/' => {
+                let v = a.v / b.v;
+                Num::new(v, (a.err + v.abs() * b.err) / b.v.abs())
+            }
+            b'%' if b.v == 0.0 => return None,
+            b'%' => Num::new(a.v % b.v, a.err + (a.v / b.v).abs() * b.err),
+            b'^' => {
+                let v = a.v.powf(b.v);
+                let relative = if a.v == 0.0 { 0.0 } else { (b.v * a.err / a.v).abs() + (a.v.abs().ln() * b.err).abs() };
+                Num::new(v, v.abs() * relative)
+            }
+            _ => unreachable!(),
+        })
     }
 }
 
@@ -104,32 +143,16 @@ struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     used_base_literal: bool,
-    /// The largest number added or subtracted so far; it sets the rounding
-    /// error a sum can carry.
-    largest: f64,
 }
 
 impl Parser<'_> {
-    /// A small sum keeps only the digits its terms can carry: 0.1+0.2-0.3 and
-    /// 100000.1-100000-0.1 are 0, 1000000.0001-1000000 is 0.0001.
-    fn sum(&mut self, a: f64, b: f64) -> f64 {
-        self.largest = self.largest.max(a.abs()).max(b.abs());
-        let v = a + b;
-        if v == 0.0 || v.abs() >= SMALL {
-            return v;
-        }
-        let noise = self.largest * 4.0 * f64::EPSILON;
-        let scale = 10f64.powi((-noise.log10()).floor().min(300.0) as i32);
-        (v * scale).round() / scale
-    }
-
     fn skip_ws(&mut self) {
         while self.i < self.s.len() && self.s[self.i] == b' ' {
             self.i += 1;
         }
     }
 
-    fn expr(&mut self, min_bp: u8) -> Option<f64> {
+    fn expr(&mut self, min_bp: u8) -> Option<Num> {
         self.skip_ws();
         let mut lhs = match self.s.get(self.i)? {
             b'(' => {
@@ -144,9 +167,10 @@ impl Parser<'_> {
             }
             b'-' => {
                 self.i += 1;
-                -self.expr(7)?
+                let n = self.expr(7)?;
+                Num { v: -n.v, ..n }
             }
-            _ => self.number()?,
+            _ => Num::new(self.number()?, 0.0),
         };
         loop {
             self.skip_ws();
@@ -164,20 +188,7 @@ impl Parser<'_> {
             }
             self.i += 1;
             let rhs = self.expr(r_bp)?;
-            lhs = match op {
-                b'+' => self.sum(lhs, rhs),
-                b'-' => self.sum(lhs, -rhs),
-                b'*' => lhs * rhs,
-                b'/' => lhs / rhs,
-                b'%' => {
-                    if rhs == 0.0 {
-                        return None;
-                    }
-                    lhs % rhs
-                }
-                b'^' => lhs.powf(rhs),
-                _ => unreachable!(),
-            };
+            lhs = lhs.apply(op, rhs)?;
         }
         Some(lhs)
     }
@@ -284,7 +295,7 @@ fn eval_conversion(q: &str) -> Option<CalcResult> {
         if let (Some((_, ff)), Some((tn, tf))) = (find_unit(table, from_txt), find_unit(table, to_txt)) {
             let v = n * ff / tf;
             // no subtraction here, so a tiny result is real and never noise
-            let num = if v != 0.0 && v.abs() < SMALL { significant6(v) } else { fmt_num(round6(v)) };
+            let num = if v.abs() < SMALL { small(v, 0.0) } else { fmt_num(round6(v)) };
             return Some(CalcResult { value: format!("{num} {tn}"), alt: None });
         }
     }
@@ -435,10 +446,22 @@ mod tests {
         assert_eq!(v("100 b to gb"), "0.0000000931323 GB");
         assert_eq!(v("1 b to tb"), "0.000000000000909495 TB");
         assert_eq!(v("0.1+0.2-0.3"), "0");
-        for noise in ["0.3-0.2-0.1", "100000.1-100000-0.1", "1000000.1-1000000-0.1", "(0.1+0.2-0.3)*1000000"] {
+        for noise in [
+            "0.3-0.2-0.1",
+            "100000.1-100000-0.1",
+            "1000000.1-1000000-0.1",
+            "(0.1+0.2-0.3)*1000000",
+            "(100000.1-100000)*10-1",
+            "(1000.1-1000)*1000-100",
+            "(1.1^2-1.21)*1000",
+            "0+0",
+        ] {
             assert_eq!(v(noise), "0", "{noise}");
         }
         assert_eq!(v("1000000.0001-1000000"), "0.0001");
+        assert_eq!(v("(1000000000000-999999999999)*0+0.0001"), "0.0001");
+        assert_eq!(v("1/10^14"), "0.00000000000001");
+        assert_eq!(v("1/10^300"), "0");
         assert_eq!(v("-17.7777777778 c to f"), "0 °F");
     }
 
