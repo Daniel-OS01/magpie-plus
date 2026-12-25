@@ -114,6 +114,9 @@ struct AppState {
     clip_thread_alive: Arc<AtomicBool>,
     /// The MCP server for AI assistants while it runs (see `mcp`).
     mcp: Arc<StdMutex<Option<mcp::Server>>>,
+    /// Counts starts and stops, changed with `mcp` locked: a server that
+    /// finishes binding after a later one of either is dropped.
+    mcp_generation: Arc<AtomicU64>,
     /// "" (off) / "starting" / "listening" / "failed: <why>".
     mcp_status: Arc<StdMutex<String>>,
     /// The file watcher over the indexed folders while it runs (see `watch`);
@@ -1352,6 +1355,7 @@ pub fn run() {
                 clip_watch: Arc::new(AtomicBool::new(clipboard_enabled)),
                 clip_thread_alive: Arc::new(AtomicBool::new(false)),
                 mcp: Arc::new(StdMutex::new(None)),
+                mcp_generation: Arc::new(AtomicU64::new(0)),
                 mcp_status: Arc::new(StdMutex::new(String::new())),
                 watcher: Arc::new(StdMutex::new(None)),
                 pending: Arc::new(StdMutex::new(watch::Pending::default())),

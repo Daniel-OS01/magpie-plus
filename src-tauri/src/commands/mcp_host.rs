@@ -140,6 +140,8 @@ pub(crate) fn start_mcp(app: AppHandle) {
     let db_path = state.db_path.clone();
     let slot = state.mcp.clone();
     let status = state.mcp_status.clone();
+    let generation = state.mcp_generation.clone();
+    let mine = begin_start(&slot, &generation);
     tauri::async_runtime::spawn(async move {
         let outcome = async {
             let (port, token) = {
@@ -158,34 +160,68 @@ pub(crate) fn start_mcp(app: AppHandle) {
                 (port, token)
             };
             let backend: Arc<dyn mcp::Backend> = Arc::new(TauriBackend { app: app.clone() });
-            let server = mcp::serve(backend, token, port).await?;
-            if server.port != port {
-                let conn = db::open(&db_path)?;
-                db::meta_set(&conn, "mcp_port", &server.port.to_string())?;
-            }
-            anyhow::Ok(server)
+            mcp::serve(backend, token, port).await
         }
         .await;
-        match outcome {
-            Ok(server) => {
-                log::info!("mcp server listening on 127.0.0.1:{}", server.port);
-                *status.lock().unwrap() = "listening".into();
-                *slot.lock().unwrap() = Some(server);
+        finish_start(&slot, &generation, &status, mine, outcome, |server| {
+            log::info!("mcp server listening on 127.0.0.1:{}", server.port);
+            let conn = db::open(&db_path)?;
+            let port = server.port.to_string();
+            if db::meta_get(&conn, "mcp_port")?.as_deref() != Some(&port) {
+                db::meta_set(&conn, "mcp_port", &port)?;
             }
-            Err(e) => {
-                log::warn!("mcp server failed to start: {e:#}");
-                *status.lock().unwrap() = format!("failed: {e}");
-            }
-        }
+            Ok(())
+        });
     });
 }
 
+/// Number a start; it replaces any start still binding.
+fn begin_start<S>(slot: &StdMutex<Option<S>>, generation: &AtomicU64) -> u64 {
+    let _slot = slot.lock().unwrap();
+    generation.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Install the server start number `mine` bound, or report why it failed.
+/// After a later stop or start the result is dropped, which closes the
+/// server; `remember` (the port) then does not run either.
+fn finish_start<S>(
+    slot: &StdMutex<Option<S>>,
+    generation: &AtomicU64,
+    status: &StdMutex<String>,
+    mine: u64,
+    outcome: Result<S>,
+    remember: impl FnOnce(&S) -> Result<()>,
+) {
+    let mut slot = slot.lock().unwrap();
+    if generation.load(Ordering::SeqCst) != mine {
+        log::info!("mcp server start overtaken by a later switch");
+        return;
+    }
+    match outcome.and_then(|server| remember(&server).map(|()| server)) {
+        Ok(server) => {
+            *slot = Some(server);
+            *status.lock().unwrap() = "listening".into();
+        }
+        Err(e) => {
+            log::warn!("mcp server failed to start: {e:#}");
+            *status.lock().unwrap() = format!("failed: {e}");
+        }
+    }
+}
+
+/// Take the server out and overtake any start still binding.
+fn take_server<S>(slot: &StdMutex<Option<S>>, generation: &AtomicU64, status: &StdMutex<String>) -> Option<S> {
+    let mut slot = slot.lock().unwrap();
+    generation.fetch_add(1, Ordering::SeqCst);
+    *status.lock().unwrap() = String::new();
+    slot.take()
+}
+
 pub(crate) fn stop_mcp(state: &AppState) {
-    if let Some(server) = state.mcp.lock().unwrap().take() {
+    if let Some(server) = take_server(&state.mcp, &state.mcp_generation, &state.mcp_status) {
         server.stop();
         log::info!("mcp server stopped");
     }
-    *state.mcp_status.lock().unwrap() = String::new();
 }
 
 /// Switch the MCP server on or off. Persisted, applied now.
@@ -256,3 +292,102 @@ mod clip_mcp_tests {
     }
 }
 
+#[cfg(test)]
+mod mcp_switch_tests {
+    use super::*;
+
+    /// Stands in for a server: open until dropped.
+    struct Fake(&'static str, Arc<AtomicBool>);
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.1.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Default)]
+    struct Host {
+        slot: StdMutex<Option<Fake>>,
+        generation: AtomicU64,
+        status: StdMutex<String>,
+        remembered: StdMutex<Vec<&'static str>>,
+    }
+
+    impl Host {
+        fn start(&self) -> u64 {
+            *self.status.lock().unwrap() = "starting".into();
+            begin_start(&self.slot, &self.generation)
+        }
+
+        fn bound(&self, mine: u64, name: &'static str) -> Arc<AtomicBool> {
+            let open = Arc::new(AtomicBool::new(true));
+            self.finish(mine, Ok(Fake(name, open.clone())));
+            open
+        }
+
+        fn finish(&self, mine: u64, outcome: Result<Fake>) {
+            finish_start(&self.slot, &self.generation, &self.status, mine, outcome, |s| {
+                self.remembered.lock().unwrap().push(s.0);
+                Ok(())
+            });
+        }
+
+        fn stop(&self) {
+            drop(take_server(&self.slot, &self.generation, &self.status));
+        }
+
+        fn running(&self) -> Option<&'static str> {
+            self.slot.lock().unwrap().as_ref().map(|s| s.0)
+        }
+
+        fn status(&self) -> String {
+            self.status.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn off_while_binding_stays_off() {
+        let host = Host::default();
+        let first = host.start();
+        host.stop();
+        let open = host.bound(first, "first");
+        assert_eq!(host.running(), None);
+        assert!(!open.load(Ordering::SeqCst), "the late server is closed");
+        assert_eq!(host.status(), "");
+        assert!(host.remembered.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn off_and_on_again_leaves_the_latest_server_whichever_binds_first() {
+        for latest_first in [false, true] {
+            let host = Host::default();
+            let first = host.start();
+            host.stop();
+            let second = host.start();
+            let (old, new) = if latest_first {
+                let new = host.bound(second, "second");
+                (host.bound(first, "first"), new)
+            } else {
+                let old = host.bound(first, "first");
+                assert_eq!(host.status(), "starting", "the second start is still binding");
+                (old, host.bound(second, "second"))
+            };
+            assert_eq!(host.running(), Some("second"));
+            assert!(!old.load(Ordering::SeqCst) && new.load(Ordering::SeqCst));
+            assert_eq!(host.status(), "listening");
+            assert_eq!(*host.remembered.lock().unwrap(), ["second"]);
+        }
+    }
+
+    #[test]
+    fn only_the_current_start_reports_a_failure() {
+        let host = Host::default();
+        let first = host.start();
+        host.stop();
+        host.finish(first, Err(anyhow::anyhow!("no port")));
+        assert_eq!(host.status(), "");
+        let second = host.start();
+        host.finish(second, Err(anyhow::anyhow!("no port")));
+        assert_eq!(host.status(), "failed: no port");
+    }
+}
