@@ -263,11 +263,14 @@ pub fn clips_by_ids(
     Ok(out)
 }
 
+/// The query of `recent_clips`, in the order of `idx_clips_recent`.
+pub(crate) fn recent_sql() -> String {
+    format!("SELECT {CLIP_COLS} FROM clips ORDER BY pinned DESC, last_copied DESC, id DESC LIMIT ?1")
+}
+
 /// Most recently copied first — what an empty query shows.
 pub fn recent_clips(conn: &Connection, limit: usize) -> Result<Vec<ClipHit>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {CLIP_COLS} FROM clips ORDER BY pinned DESC, last_copied DESC, id DESC LIMIT ?1"
-    ))?;
+    let mut stmt = conn.prepare(&recent_sql())?;
     let rows = stmt
         .query_map([limit as i64], row_to_hit)?
         .collect::<rusqlite::Result<Vec<_>>>()?;

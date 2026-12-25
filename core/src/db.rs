@@ -440,6 +440,15 @@ fn migrate_steps(conn: &Connection) -> Result<()> {
     ensure_column(conn, "files", "ocr_attempt_revision", "TEXT")?;
     ensure_column(conn, "video_shots", "ocr_revision", "TEXT")?;
     ensure_column(conn, "video_shots", "ocr_attempt_revision", "TEXT")?;
+    // Without these, counting or wiping one folder reads every file, the clip
+    // list sorts the whole history on every open, and a video text search
+    // reads past each shot's thumbnail and vector to reach its text.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id);
+         CREATE INDEX IF NOT EXISTS idx_clips_recent ON clips(pinned DESC, last_copied DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS idx_video_shots_text
+         ON video_shots(file_id, start_ms, ocr_text) WHERE ocr_text > '';",
+    )?;
     // zips indexed before their entry lists were: once, mark them changed so
     // the next walk reads them again (the walk re-reads a file whose mtime
     // differs from the index's)
@@ -724,8 +733,7 @@ fn repair_unc_folders(conn: &Connection) -> Result<()> {
         &format!("UPDATE OR IGNORE folders SET path = '\\\\' || substr(path, 5) WHERE {BROKEN}"),
         [],
     )?;
-    // every open runs this: the delete below walks every file row (no index
-    // on folder_id), 0.6 s at 93,000 files, so only when there is one to go
+    // every open runs this, so the delete below only when there is one to go
     let left: bool = conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM folders WHERE {BROKEN})"), [], |r| r.get(0))?;
     if !left {
         return Ok(());
@@ -1120,6 +1128,25 @@ pub fn build_fts_query(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each query reads through the index made for it: no walk of the whole
+    /// table, and no sort of it.
+    #[test]
+    fn frequent_queries_use_their_indexes() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let args = vec![rusqlite::types::Null; stmt.parameter_count()];
+            let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap().join("; ")
+        };
+        let folders = plan(crate::files::LIST_FOLDERS);
+        assert!(folders.contains("COVERING INDEX idx_files_folder"), "{folders}");
+        let clips = plan(&crate::clips::recent_sql());
+        assert!(clips.contains("idx_clips_recent") && !clips.contains("TEMP B-TREE"), "{clips}");
+        let shots = plan(crate::videos::OCR_SEARCH);
+        assert!(shots.contains("COVERING INDEX idx_video_shots_text"), "{shots}");
+    }
 
     /// Several threads open the same database at once, as the indexer, the
     /// bookmark sync and the video pass do at startup: every open succeeds.

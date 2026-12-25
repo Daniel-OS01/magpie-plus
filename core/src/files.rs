@@ -340,12 +340,13 @@ pub fn remove_folder(conn: &Connection, folder_id: i64) -> Result<()> {
     Ok(())
 }
 
+/// The query of `list_folders`; it counts through `idx_files_folder`.
+pub(crate) const LIST_FOLDERS: &str = "SELECT f.id, f.path, COUNT(fi.id), f.unreachable FROM folders f
+     LEFT JOIN files fi ON fi.folder_id = f.id
+     GROUP BY f.id ORDER BY f.path";
+
 pub fn list_folders(conn: &Connection) -> Result<Vec<FolderInfo>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.id, f.path, COUNT(fi.id), f.unreachable FROM folders f
-         LEFT JOIN files fi ON fi.folder_id = f.id
-         GROUP BY f.id ORDER BY f.path",
-    )?;
+    let mut stmt = conn.prepare(LIST_FOLDERS)?;
     let rows = stmt
         .query_map([], |r| {
             Ok(FolderInfo {
