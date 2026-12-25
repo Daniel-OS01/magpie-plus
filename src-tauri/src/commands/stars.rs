@@ -115,17 +115,16 @@ pub(crate) fn open_repo(app: AppHandle, url: String) -> Result<(), String> {
 
 // ---------- local files ----------
 
-/// Wipe the whole star index (repos, READMEs, vectors) and sync from zero.
+/// Sync the whole star index (repos, READMEs, vectors) from zero. The old
+/// one goes once GitHub has listed the stars, so a failed rebuild keeps it.
 #[tauri::command]
-pub(crate) async fn rebuild_stars(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    if state.sync_running.load(Ordering::SeqCst) {
+pub(crate) fn rebuild_stars(app: AppHandle) -> Result<(), String> {
+    if is_hebrew_local(&app) {
+        return Err("star sync is off in this build".into());
+    }
+    if !start_star_sync(app, true) {
         return Err("sync is running; try again when it finishes".into());
     }
-    {
-        let conn = state.db.lock().await;
-        conn.execute("DELETE FROM repos", []).map_err(err_str)?;
-    }
-    spawn_sync(app);
     Ok(())
 }
 
@@ -145,19 +144,24 @@ pub(crate) fn spawn_launch_sync(app: AppHandle) {
 }
 
 pub(crate) fn spawn_sync(app: AppHandle) {
+    start_star_sync(app, false);
+}
+
+/// False when no sync was started: one is running, or this build has none.
+fn start_star_sync(app: AppHandle, rebuild: bool) -> bool {
     if is_hebrew_local(&app) {
-        return;
+        return false;
     }
     let state = app.state::<AppState>();
     if state.sync_running.swap(true, Ordering::SeqCst) {
-        return; // already running
+        return false; // already running
     }
     let running = state.sync_running.clone();
     let embedder = state.embedder.clone();
     let db_path = state.db_path.clone();
     let store = state.store.clone();
     tauri::async_runtime::spawn(async move {
-        let outcome = run_sync(app.clone(), db_path.clone(), embedder).await;
+        let outcome = run_sync(app.clone(), db_path.clone(), embedder, rebuild).await;
         reload_store(&db_path, &store);
         running.store(false, Ordering::SeqCst);
         match outcome {
@@ -176,23 +180,28 @@ pub(crate) fn spawn_sync(app: AppHandle) {
             }
         }
     });
+    true
 }
 
 pub(crate) async fn run_sync(
     app: AppHandle,
     db_path: PathBuf,
     embedder: Arc<StdMutex<Option<Embedder>>>,
+    rebuild: bool,
 ) -> Result<serde_json::Value> {
     // own connection: WAL lets the search connection keep reading meanwhile
     let mut conn = db::open(&db_path)?;
     let Some(token) = db::meta_get(&conn, "token")? else {
+        if rebuild {
+            anyhow::bail!("no GitHub token; add one to rebuild the stars");
+        }
         // fresh install, nothing to sync yet — not an error
         return Ok(json!({ "skipped": "no_token" }));
     };
     let client = GithubClient::new(&token)?;
 
     let progress_app = app.clone();
-    let synced = sync::sync(&mut conn, &client, move |p| {
+    let synced = sync::sync(&mut conn, &client, rebuild, move |p| {
         let _ = progress_app.emit("sync-progress", &p);
     })
     .await;
