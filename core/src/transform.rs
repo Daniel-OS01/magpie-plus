@@ -76,7 +76,14 @@ pub fn transform(query: &str) -> Option<TransformResult> {
             } else {
                 // reverse: a numeric timestamp becomes readable local time
                 let n: i64 = rest.parse().ok()?;
-                let secs = if n > 100_000_000_000 { n / 1000 } else { n }; // ms input
+                // seconds, ms, us or ns, told apart by magnitude
+                let per_sec = match n.unsigned_abs() {
+                    0..=100_000_000_000 => 1,
+                    100_000_000_001..=100_000_000_000_000 => 1_000,
+                    100_000_000_000_001..=100_000_000_000_000_000 => 1_000_000,
+                    _ => 1_000_000_000,
+                };
+                let secs = n.div_euclid(per_sec);
                 let dt = chrono::DateTime::from_timestamp(secs, 0)?;
                 Some(TransformResult {
                     label: "local time".into(),
@@ -573,7 +580,9 @@ fn jwt_verb(rest: &str) -> Option<TransformResult> {
             .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|| secs.to_string())
     };
-    let exp = match payload.get("exp").and_then(|e| e.as_i64()) {
+    // a NumericDate (RFC 7519) may be fractional
+    let exp_at = payload.get("exp").and_then(|e| e.as_i64().or_else(|| e.as_f64().map(|f| f.floor() as i64)));
+    let exp = match exp_at {
         Some(e) if e < now => format!("expired {}", when(e)),
         Some(e) => format!("expires {}", when(e)),
         None => "no expiry".into(),
@@ -1023,6 +1032,28 @@ mod tests {
         assert_eq!(transform("sha256 abc").unwrap().label, "SHA-256 of 3 bytes");
         // UTF-8 bytes, not chars
         assert_eq!(transform("md5 中").unwrap().label, "MD5 of 3 bytes");
+    }
+
+    #[test]
+    fn jwt_fractional_exp_is_an_expiry() {
+        use base64::Engine;
+        let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
+        for exp in ["1700000000.5", "1.7e9"] {
+            let token = format!("{}.{}.sig", b64(r#"{"alg":"HS256"}"#), b64(&format!(r#"{{"exp":{exp}}}"#)));
+            let label = transform(&format!("jwt {token}")).unwrap().label;
+            assert!(label.contains("expired"), "{exp}: {label}");
+        }
+    }
+
+    #[test]
+    fn ts_accepts_micro_and_nanoseconds() {
+        for n in ["1700000000", "1700000000000", "1700000000000000", "1700000000000000000"] {
+            let value = transform(&format!("ts {n}")).unwrap().value;
+            assert!(value.starts_with("2023-11-1"), "{n}: {value}");
+        }
+        // negative milliseconds are scaled too
+        let value = transform("ts -1000000000000").unwrap().value;
+        assert!(value.starts_with("1938-04-2"), "{value}");
     }
 
     #[test]
