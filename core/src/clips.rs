@@ -566,18 +566,39 @@ pub fn set_clipboard_text(text: &str) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("clipboard: {e}"))
 }
 
-/// Password managers mark clipboard entries that monitors must ignore.
+/// The value of Windows' `CanIncludeInClipboardHistory`: a DWORD, 0 for "do
+/// not keep", 1 for an explicit yes. A value that cannot be read counts as no.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn history_opt_out(value: Option<&[u8]>) -> bool {
+    value.and_then(|v| v.first_chunk::<4>()).is_none_or(|v| u32::from_le_bytes(*v) == 0)
+}
+
+/// Password managers mark clipboard entries that monitors must ignore: by the
+/// presence of a format, or by a zero in `CanIncludeInClipboardHistory`.
 #[cfg(windows)]
 fn sensitive_clip_present() -> bool {
     use std::sync::OnceLock;
-    static FORMATS: OnceLock<Vec<u32>> = OnceLock::new();
-    let formats = FORMATS.get_or_init(|| {
-        ["ExcludeClipboardContentFromMonitorProcessing", "CF_CLIPBOARD_VIEWER_IGNORE"]
-            .iter()
-            .filter_map(|n| clipboard_win::register_format(n).map(|f| f.get()))
-            .collect()
+    static FORMATS: OnceLock<(Vec<u32>, Option<u32>)> = OnceLock::new();
+    let register = |n: &str| clipboard_win::register_format(n).map(|f| f.get());
+    let (ignore, history) = FORMATS.get_or_init(|| {
+        let ignore = [
+            "ExcludeClipboardContentFromMonitorProcessing",
+            "Clipboard Viewer Ignore",
+            "CF_CLIPBOARD_VIEWER_IGNORE",
+        ];
+        (ignore.into_iter().filter_map(register).collect(), register("CanIncludeInClipboardHistory"))
     });
-    formats.iter().any(|&f| clipboard_win::is_format_avail(f))
+    if ignore.iter().any(|&f| clipboard_win::is_format_avail(f)) {
+        return true;
+    }
+    history.is_some_and(|f| {
+        clipboard_win::is_format_avail(f) && {
+            let mut value = Vec::new();
+            let read = clipboard_win::Clipboard::new_attempts(10)
+                .and_then(|_open| clipboard_win::raw::get_vec(f, &mut value));
+            history_opt_out(read.is_ok().then_some(value.as_slice()))
+        }
+    })
 }
 
 /// macOS password managers mark the pasteboard with nspasteboard.org types
@@ -625,6 +646,38 @@ mod tests {
             }
         }
         assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn a_zero_history_flag_means_do_not_keep() {
+        use super::history_opt_out;
+        assert!(history_opt_out(Some(&0u32.to_le_bytes())));
+        assert!(!history_opt_out(Some(&1u32.to_le_bytes())), "an explicit yes");
+        assert!(history_opt_out(None) && history_opt_out(Some(&[1])), "unreadable: stay private");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clips_marked_private_by_their_source_are_recognized() {
+        use clipboard_win::{raw, register_format, Clipboard};
+        let marked = |marker: Option<(&str, &[u8])>| {
+            {
+                let _open = Clipboard::new_attempts(50).unwrap();
+                let text: Vec<u8> = "copied\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+                raw::set(clipboard_win::formats::CF_UNICODETEXT, &text).unwrap();
+                if let Some((name, data)) = marker {
+                    raw::set_without_clear(register_format(name).unwrap().get(), data).unwrap();
+                }
+            }
+            super::sensitive_clip_present()
+        };
+        assert!(!marked(None));
+        assert!(marked(Some(("ExcludeClipboardContentFromMonitorProcessing", &[0]))));
+        assert!(marked(Some(("Clipboard Viewer Ignore", &[0]))));
+        assert!(marked(Some(("CanIncludeInClipboardHistory", &0u32.to_le_bytes()))));
+        assert!(!marked(Some(("CanIncludeInClipboardHistory", &1u32.to_le_bytes()))));
+        let _open = Clipboard::new_attempts(50).unwrap();
+        let _ = raw::empty();
     }
 
     #[test]
