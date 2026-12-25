@@ -3,7 +3,7 @@
 //! opened in whatever the user already keeps notes in.
 
 use anyhow::{Context, Result};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Where notes go when the user has not chosen a file: next to the database.
@@ -24,10 +24,18 @@ pub fn append(path: &Path, text: &str) -> Result<()> {
     let line = format_line(chrono::Local::now().format("%Y-%m-%d %H:%M").to_string().as_str(), text);
     let mut f = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
         .with_context(|| format!("open {}", path.display()))?;
-    f.write_all(line.as_bytes())?;
+    // the file is edited elsewhere, often by editors that leave no final newline
+    let mut last = *b"\n";
+    if f.metadata()?.len() > 0 {
+        f.seek(SeekFrom::End(-1))?;
+        f.read_exact(&mut last)?;
+    }
+    let sep = if last[0] == b'\n' { "" } else { "\n" };
+    f.write_all(format!("{sep}{line}").as_bytes())?;
     Ok(())
 }
 
@@ -84,7 +92,6 @@ pub fn recent(path: &Path, limit: usize) -> Result<(Vec<Entry>, usize)> {
 pub const READ_CAP: u64 = 1 << 20;
 
 fn read_tail(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
     let mut buf = Vec::new();
@@ -137,6 +144,27 @@ mod tests {
         assert!(lines[0].starts_with("- ") && lines[0].ends_with("  first"));
         assert!(lines[1].ends_with("  second"));
         assert!(append(&path, "   ").is_err(), "blank notes are refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_starts_a_new_line_when_the_file_lacks_one() {
+        let dir = std::env::temp_dir().join(format!("magpie-notes-eol-{}", std::process::id()));
+        let path = dir.join("notes.md");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = "# mine\n- 2026-09-01 14:03  buy milk";
+        std::fs::write(&path, old).unwrap();
+        append(&path, "call mom").unwrap();
+        assert_eq!(recent(&path, 5).unwrap().1, 2);
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.starts_with(&format!("{old}\n- ")), "{body:?}");
+        // no blank line after a CRLF ending, nor at the top of an empty file
+        for before in ["# mine\r\n", ""] {
+            std::fs::write(&path, before).unwrap();
+            append(&path, "x").unwrap();
+            let body = std::fs::read_to_string(&path).unwrap();
+            assert!(body.starts_with(&format!("{before}- ")), "{body:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
