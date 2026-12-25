@@ -619,6 +619,12 @@ pub fn set_shot_ocr(conn: &Connection, shot_id: i64, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// The query of `video_ocr_search`. `ocr_text > ''` lets SQLite answer from
+/// the partial index `idx_video_shots_text`.
+pub(crate) const OCR_SEARCH: &str = "SELECT file_id, id, MIN(start_ms) FROM video_shots
+     WHERE ocr_text > '' AND ocr_text LIKE ?1 ESCAPE '\\'
+     GROUP BY file_id LIMIT ?2";
+
 /// Videos whose shot OCR text contains the query (plain substring — OCR text
 /// has no reliable word boundaries). One hit per video: its earliest
 /// matching shot, so Enter jumps to the first time the text appears.
@@ -631,11 +637,7 @@ pub fn video_ocr_search(conn: &Connection, query: &str, limit: usize) -> Result<
         "%{}%",
         q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
     );
-    let mut stmt = conn.prepare(
-        "SELECT file_id, id, MIN(start_ms) FROM video_shots
-         WHERE ocr_text LIKE ?1 ESCAPE '\\'
-         GROUP BY file_id LIMIT ?2",
-    )?;
+    let mut stmt = conn.prepare(OCR_SEARCH)?;
     let rows = stmt.query_map(params![pat, limit as i64], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
     })?;
