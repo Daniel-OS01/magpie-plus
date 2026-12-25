@@ -253,8 +253,19 @@ pub fn clear_folder_files(conn: &Connection, folder_id: i64) -> Result<()> {
 /// a file is read when its mtime differs from the index's, and none is -1.
 /// Rows stay, so a folder that cannot be opened now keeps its files and is
 /// read again once it is back; vectors are redone only where the text changed.
+/// Images and videos have no size cap, and a changed mtime drops their
+/// vectors, shots and OCR text: those rows are left alone.
 pub fn reread_all(conn: &Connection) -> Result<()> {
-    conn.execute("UPDATE files SET mtime = -1", [])?;
+    let exts = IMAGE_EXTS
+        .iter()
+        .chain(crate::videos::VIDEO_EXTS)
+        .map(|e| format!("'{e}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    conn.execute(
+        &format!("UPDATE files SET mtime = -1 WHERE ext IS NULL OR lower(ext) NOT IN ({exts})"),
+        [],
+    )?;
     Ok(())
 }
 
