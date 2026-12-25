@@ -151,7 +151,9 @@ pub(crate) fn cached_app_icons(state: State<'_, AppState>) -> std::collections::
     state.app_icons.lock().unwrap().clone()
 }
 
-#[tauri::command]
+// async: the shell answers only once the app has started, which can wait on
+// a UAC prompt; off the main thread the palette does not freeze meanwhile
+#[tauri::command(async)]
 pub(crate) fn launch_app(app: AppHandle, target: String) -> Result<(), String> {
     // moved or uninstalled since the last scan (issue #4: an app moved into
     // a folder still listed and would not open): rescan now and say so
@@ -235,14 +237,7 @@ pub(crate) fn run_app_as_admin(app: AppHandle, state: State<'_, AppState>, targe
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        // single quotes are doubled for PowerShell's literal string
-        let literal = target.replace('\'', "''");
-        std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &format!("Start-Process -Verb RunAs -FilePath '{literal}'")])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .spawn()
-            .map_err(err_str)?;
+        magpie_core::launch::run_as_admin_command(&target).spawn().map_err(err_str)?;
         hide_palette(&app);
         Ok(())
     }

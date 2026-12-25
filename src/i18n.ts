@@ -714,6 +714,7 @@ const ZH: Record<string, string> = {
   dice: "骰子",
   system: "系统状况",
   "QR code in the copied image": "复制的图片里的二维码",
+  "Images are copied one at a time": "图片只能逐张复制",
   "Turn on clipboard history to compare the last two things you copied": "打开剪贴板历史后，才能对比最近两次复制的内容",
   "Copy two pieces of text first; diff compares the last two": "先复制两段文字，diff 会对比最近的两段",
   "The last two copies are the same": "最近两次复制的内容完全相同",

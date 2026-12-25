@@ -28,6 +28,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
+      - run: node scripts/tests/palette.mjs
       - run: ./scripts/stage-windows-runtime.ps1
       - shell: pwsh
         run: |

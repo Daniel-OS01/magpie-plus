@@ -114,9 +114,9 @@ fn parse_days(s: &str) -> Option<i64> {
     let n: i64 = num.parse().ok()?;
     match unit {
         'd' => Some(n),
-        'w' => Some(n * 7),
-        'm' => Some(n * 30),
-        'y' => Some(n * 365),
+        'w' => Some(n.saturating_mul(7)),
+        'm' => Some(n.saturating_mul(30)),
+        'y' => Some(n.saturating_mul(365)),
         _ => None,
     }
 }
@@ -210,6 +210,10 @@ mod tests {
         // saturated span has a cutoff of exactly 0 (only negative mtimes fall out)
         assert!(f.matches(None, 0, i64::MAX, "", i64::MIN));
         assert!(!f.matches(None, 0, i64::MIN, "", i64::MAX));
+        // a unit that multiplies past i64 saturates too
+        for q in ["5000000000000000000w", "5000000000000000000m", "5000000000000000000y"] {
+            assert_eq!(parse(q).0.within_days, Some(i64::MAX), "{q}");
+        }
         // a count too big for i64 is not a filter at all, just text
         let (g, text) = parse("999999999999999999999d");
         assert!(g.is_empty());
