@@ -1,5 +1,5 @@
 import { runConfirmedAction } from "./confirmed-action";
-import { recordedKey, sendClipText, shortcutKey, tabIndex, withoutClips } from "./palette";
+import { recordedKey, searchByImage, sendClipText, shortcutKey, tabIndex, withoutClips } from "./palette";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
@@ -1535,6 +1535,8 @@ export default function App() {
   const needsTokenRef = useRef(false);
   const imageQueryRef = useRef<ImageQuery | null>(null);
   imageQueryRef.current = imageQuery;
+  // the image whose results are on screen
+  const imageShownRef = useRef<ImageQuery | null>(null);
   const showSettingsRef = useRef(showSettings);
   showSettingsRef.current = showSettings;
 
@@ -2183,19 +2185,28 @@ export default function App() {
     setBinNoAccess(false);
     if (imageQuery) {
       const seq = ++searchSeqRef.current;
-      invoke<Hit[]>("search_by_image", {
-        path: imageQuery.path ?? null,
-        bytesB64: imageQuery.bytesB64 ?? null,
-      })
-        .then((hits) => {
-          if (seq !== searchSeqRef.current || imageQueryRef.current !== imageQuery) return;
+      void searchByImage({
+        search: () =>
+          invoke<Hit[]>("search_by_image", {
+            path: imageQuery.path ?? null,
+            bytesB64: imageQuery.bytesB64 ?? null,
+          }),
+        // another tab asks for the same image again: its rows can stay
+        again: imageShownRef.current === imageQuery,
+        live: () => seq === searchSeqRef.current && imageQueryRef.current === imageQuery,
+        clear: () => {
+          setResults([]);
+          setSelected(0);
+          setSelAnchor(null);
+        },
+        show: (hits) => {
+          imageShownRef.current = imageQuery;
           setResults(localScope === "images" ? hits.filter((h) => h.kind === "file") : hits);
           setSelected(0);
           setLastError(null);
-        })
-        .catch((e) => {
-          if (seq === searchSeqRef.current && imageQueryRef.current === imageQuery) setLastError(String(e));
-        });
+        },
+        fail: (e) => setLastError(String(e)),
+      });
       return;
     }
     followKeyRef.current = null;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { recordedKey, sendClipText, shortcutKey, tabIndex, withoutClips } from "../../src/palette.ts";
+import { recordedKey, searchByImage, sendClipText, shortcutKey, tabIndex, withoutClips } from "../../src/palette.ts";
 
 const press = (key, code, ...mods) => ({
   key,
@@ -76,3 +76,30 @@ const spans = [...(read("App.tsx") + read("PreviewWindow.tsx")).matchAll(/classN
 );
 assert.equal(spans.length, 6);
 for (const [span, , bdi] of spans) assert.ok(bdi, span);
+
+// An image query drops the text results before it asks, so a slow or failed
+// search leaves nothing unrelated to open.
+const imageRun = async (search, { again = false, live = true } = {}) => {
+  let list = ["text result"];
+  let during;
+  let error = null;
+  await searchByImage({
+    search: () => {
+      during = list;
+      return search();
+    },
+    again,
+    live: () => live,
+    clear: () => (list = []),
+    show: (hits) => (list = hits),
+    fail: (e) => (error = e),
+  });
+  return { during, list, error };
+};
+const found = async () => ["photo"];
+const notReady = async () => Promise.reject("not ready");
+assert.deepEqual(await imageRun(found), { during: [], list: ["photo"], error: null });
+assert.deepEqual(await imageRun(notReady), { during: [], list: [], error: "not ready" });
+assert.deepEqual(await imageRun(found, { live: false }), { during: [], list: [], error: null });
+// the same image asked again keeps its rows meanwhile
+assert.deepEqual((await imageRun(found, { again: true })).during, ["text result"]);

@@ -77,3 +77,22 @@ export function tabIndex(tabs: { id: string }[], id: string): number {
 export function withoutClips<T extends { kind: string; id?: string | number }>(rows: T[], ids: number[]): T[] {
   return rows.filter((r) => !(r.kind === "clip" && ids.includes(r.id as number)));
 }
+
+/// Runs an image search. Rows of an earlier query go before it is asked, so
+/// neither a slow answer nor a failure leaves them for Enter to open.
+export async function searchByImage<T>(o: {
+  search: () => Promise<T[]>;
+  again: boolean;
+  live: () => boolean;
+  clear: () => void;
+  show: (hits: T[]) => void;
+  fail: (e: unknown) => void;
+}): Promise<void> {
+  if (!o.again) o.clear();
+  try {
+    const hits = await o.search();
+    if (o.live()) o.show(hits);
+  } catch (e) {
+    if (o.live()) o.fail(e);
+  }
+}
