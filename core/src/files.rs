@@ -887,11 +887,17 @@ fn extract_office_text(path: &Path, char_cap: usize) -> Option<String> {
         if f.take(MAX_PDF_SIZE).read_to_string(&mut xml).is_err() {
             continue;
         }
-        // paragraph/row closers become newlines before markup is stripped
+        // paragraph/row closers and line breaks become newlines, tabs become
+        // spaces, before markup is stripped. "<w:tab" also hits tab stop
+        // definitions, where the space is collapsed away.
         let xml = xml
             .replace("</w:p>", "\n")
             .replace("</a:p>", "\n")
-            .replace("</si>", "\n");
+            .replace("</si>", "\n")
+            .replace("<w:br", "\n<w:br")
+            .replace("<w:cr", "\n<w:cr")
+            .replace("<a:br", "\n<a:br")
+            .replace("<w:tab", " <w:tab");
         out.push_str(&strip_xml_text(&xml));
         out.push('\n');
         if out.len() >= char_cap.saturating_mul(4) {
@@ -2650,6 +2656,27 @@ mod tests {
         let xml = "<w:p><w:t>Hello &amp; world</w:t></w:p><w:p><w:t>next</w:t></w:p>";
         let text = strip_xml_text(&xml.replace("</w:p>", "\n"));
         assert_eq!(text, "Hello & world\nnext");
+    }
+
+    #[test]
+    fn office_breaks_and_tabs_separate_words() {
+        let dir = std::env::temp_dir().join(format!("magpie-office-breaks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let docx = dir.join("a.docx");
+        let word = concat!(
+            r#"<w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>"#,
+            r#"<w:r><w:t>alpha</w:t><w:br/><w:t>beta</w:t><w:tab/><w:t>gamma</w:t>"#,
+            r#"<w:br w:type="page"/><w:t>שלום</w:t><w:cr/><w:t>עולם</w:t></w:r></w:p>"#,
+        );
+        make_zip(&docx, &[("word/document.xml", word)]);
+        assert_eq!(extract_office_text(&docx, CONTENT_CHAR_CAP).as_deref(), Some("alpha\nbeta gamma\nשלום\nעולם"));
+
+        let pptx = dir.join("a.pptx");
+        let slide = r#"<a:p><a:r><a:t>one</a:t></a:r><a:br/><a:r><a:t>two</a:t></a:r><a:br><a:rPr/></a:br><a:r><a:t>three</a:t></a:r></a:p>"#;
+        make_zip(&pptx, &[("ppt/slides/slide1.xml", slide)]);
+        assert_eq!(extract_office_text(&pptx, CONTENT_CHAR_CAP).as_deref(), Some("one\ntwo\nthree"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
