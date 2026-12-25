@@ -368,8 +368,10 @@ mod tests {
         let make = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:MAGPIE_PATH); \
                     $s.TargetPath = $env:ComSpec; $s.Arguments = '/c echo started> out.txt'; \
                     $s.WorkingDirectory = (Split-Path $env:MAGPIE_PATH); $s.WindowStyle = 7; $s.Save()";
-        let made = powershell_on(make, &dir.join(name).to_string_lossy()).output().unwrap();
-        assert!(dir.join(name).exists(), "{}", String::from_utf8_lossy(&made.stderr));
+        let plain = dir.join("plain.lnk");
+        let made = powershell_on(make, &plain.to_string_lossy()).output().unwrap();
+        assert!(plain.exists(), "{}", String::from_utf8_lossy(&made.stderr));
+        std::fs::rename(&plain, dir.join(name)).unwrap();
         crate::apps::launch_app(&format!("{}/{name}", dir.display())).unwrap();
         let started = (0..200).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(100));
