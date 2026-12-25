@@ -330,8 +330,13 @@ impl Snapshot {
         std::fs::copy(src, &snap.path)?;
         let wal = sidecar(src, "-wal");
         if wal.is_file() {
-            // best effort: without it the copy is older, not broken
-            let _ = std::fs::copy(&wal, sidecar(&snap.path, "-wal"));
+            match std::fs::copy(&wal, sidecar(&snap.path, "-wal")) {
+                // the browser closed just now, and put it into the main file
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::copy(src, &snap.path)?,
+                // without it the copy is older, and what only the log has
+                // would count as deleted
+                copied => copied?,
+            };
         }
         Ok(snap)
     }
@@ -599,6 +604,30 @@ mod tests {
         }
         assert!(!path.exists() && !sidecar(&path, "-wal").exists() && !sidecar(&path, "-shm").exists(), "cleaned up");
         drop(live);
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_log_that_cannot_be_copied_is_no_snapshot() {
+        let d = std::env::temp_dir().join(format!("magpie-wal-locked-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (db, wal) = (d.join("places.sqlite"), d.join("places.sqlite-wal"));
+        std::fs::write(&db, "db").unwrap();
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(&wal).unwrap()
+        };
+        // a regular file whose first byte cannot be read, also by root
+        #[cfg(target_os = "linux")]
+        std::os::unix::fs::symlink("/proc/self/mem", &wal).unwrap();
+        assert!(wal.is_file());
+        assert!(Snapshot::of(&db).is_err());
+        #[cfg(windows)]
+        drop(held);
+        std::fs::remove_file(&wal).unwrap();
+        assert!(Snapshot::of(&db).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

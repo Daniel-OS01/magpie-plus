@@ -147,23 +147,39 @@ pub(crate) fn spawn_sync(app: AppHandle) {
     start_star_sync(app, false);
 }
 
+/// Holds a "running" flag, and gives it back on a panic too: otherwise every
+/// later sync would be refused until a restart.
+struct Running(Arc<AtomicBool>);
+
+impl Running {
+    /// None when somebody holds it already.
+    fn take(flag: &Arc<AtomicBool>) -> Option<Self> {
+        (!flag.swap(true, Ordering::SeqCst)).then(|| Running(flag.clone()))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// False when no sync was started: one is running, or this build has none.
 fn start_star_sync(app: AppHandle, rebuild: bool) -> bool {
     if is_hebrew_local(&app) {
         return false;
     }
     let state = app.state::<AppState>();
-    if state.sync_running.swap(true, Ordering::SeqCst) {
+    let Some(running) = Running::take(&state.sync_running) else {
         return false; // already running
-    }
-    let running = state.sync_running.clone();
+    };
     let embedder = state.embedder.clone();
     let db_path = state.db_path.clone();
     let store = state.store.clone();
     tauri::async_runtime::spawn(async move {
         let outcome = run_sync(app.clone(), db_path.clone(), embedder, rebuild).await;
         reload_store(&db_path, &store);
-        running.store(false, Ordering::SeqCst);
+        drop(running);
         match outcome {
             Ok(v) => {
                 let _ = app.emit("sync-done", v);
@@ -250,3 +266,20 @@ pub(crate) async fn run_sync(
     Ok(json!({ "report": report, "embedded": embedded }))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sync_that_panics_does_not_block_the_next() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let first = Running::take(&flag).unwrap();
+        assert!(Running::take(&flag).is_none(), "one at a time");
+        let died = std::thread::spawn(move || {
+            let _held = first;
+            panic!("expected by this test");
+        });
+        assert!(died.join().is_err());
+        assert!(Running::take(&flag).is_some());
+    }
+}
