@@ -172,7 +172,10 @@ pub fn default_edit(path: &Path) -> Launch {
 /// would: it resolves a shortcut (with its arguments and folder) and a Store
 /// app. The target is handed over whole, never read as a command line.
 pub fn app_with_shell(target: &str) -> Launch {
-    let mut l = Launch::new(target, &[]);
+    // the app list joins Start Menu paths with "/", which the shell's parser
+    // does not take; a Store app's name is no path
+    let target = if target.starts_with("shell:") { target.to_string() } else { target.replace('/', "\\") };
+    let mut l = Launch::new(&target, &[]);
     l.shell_open = true;
     l.verb = "";
     l
@@ -351,6 +354,29 @@ mod tests {
             assert!(l.args.is_empty());
             assert_eq!(l.verb, "", "the default action, as with a double click");
         }
+        assert_eq!(app_with_shell(r"C:\Data\Microsoft/Windows/a.lnk").program, r"C:\Data\Microsoft\Windows\a.lnk");
+    }
+
+    /// The whole way, as the app list does it: a shortcut with arguments and
+    /// a start folder, an awkward name, and "/" in its path.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_shortcut_starts_with_its_arguments_and_folder() {
+        let dir = std::env::temp_dir().join(format!("magpie-shortcut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "it's & 100%PATH% app.lnk";
+        let make = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:MAGPIE_PATH); \
+                    $s.TargetPath = $env:ComSpec; $s.Arguments = '/c echo started> out.txt'; \
+                    $s.WorkingDirectory = (Split-Path $env:MAGPIE_PATH); $s.WindowStyle = 7; $s.Save()";
+        let made = powershell_on(make, &dir.join(name).to_string_lossy()).output().unwrap();
+        assert!(dir.join(name).exists(), "{}", String::from_utf8_lossy(&made.stderr));
+        crate::apps::launch_app(&format!("{}/{name}", dir.display())).unwrap();
+        let started = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::fs::read_to_string(dir.join("out.txt")).is_ok_and(|s| s.trim() == "started")
+        });
+        assert!(started, "the shortcut did not run in its folder");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
