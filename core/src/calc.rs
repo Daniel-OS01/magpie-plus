@@ -92,7 +92,10 @@ fn small(v: f64, err: f64) -> String {
     let exact = -err.max(1e-300).log10().ceil();
     let decimals = (5.0 - v.abs().log10().floor()).min(exact).max(0.0) as usize;
     let s = format!("{v:.decimals$}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
+    match s.trim_end_matches('0').trim_end_matches('.') {
+        "-0" | "-" | "" => "0".into(),
+        s => s.to_string(),
+    }
 }
 
 fn fmt_num(v: f64) -> String {
@@ -455,6 +458,7 @@ mod tests {
             "(1000.1-1000)*1000-100",
             "(1.1^2-1.21)*1000",
             "0+0",
+            "1000000-1000000.0000000005",
         ] {
             assert_eq!(v(noise), "0", "{noise}");
         }
