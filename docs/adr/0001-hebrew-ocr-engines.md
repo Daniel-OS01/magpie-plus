@@ -10,7 +10,7 @@ OCR work uses bounded database batches and persists attempts after each row. An 
 
 ## Windows build
 
-Run from the fork root with pnpm 11 and the MSVC Rust toolchain. Prepare the signed runtime with the staging script described below. Set `ORT_DYLIB_PATH` for development binaries that have no adjacent runtime DLL.
+Run from the fork root with pnpm 11, the MSVC Rust toolchain and the .NET 10 SDK, which the staging script needs to verify the package signature. Check it with `dotnet --info`. Prepare the signed runtime with the staging script described below. Set `ORT_DYLIB_PATH` for development binaries that have no adjacent runtime DLL.
 
 ```powershell
 ./scripts/stage-windows-runtime.ps1
