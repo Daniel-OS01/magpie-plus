@@ -958,6 +958,10 @@ async function holdOpen<T>(f: () => Promise<T>): Promise<T> {
   }
 }
 
+/// The shell answers only once an app has started, and the palette is still
+/// there until then.
+let launchingApp = false;
+
 const ALL_SOURCES = [
   { id: "local", label: "Local Files" },
   { id: "github-stars", label: "GitHub Stars" },
@@ -3039,7 +3043,13 @@ export default function App() {
       } else if (hit.kind === "bookmark" || hit.kind === "history") {
         await invoke("open_repo", { url: hit.url });
       } else if (hit.kind === "app") {
-        await invoke("launch_app", { target: hit.target });
+        if (launchingApp) return; // a second Enter while the first still starts
+        launchingApp = true;
+        try {
+          await invoke("launch_app", { target: hit.target });
+        } finally {
+          launchingApp = false;
+        }
       } else if (hit.kind === "clip") {
         if (hit.clip_kind === "image") {
           await invoke("copy_image_clip", { clipId: hit.id });
