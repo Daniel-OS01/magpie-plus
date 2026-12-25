@@ -275,15 +275,18 @@ fn split_args(rest: &str, n: usize) -> Vec<String> {
 
 pub fn matches(scripts: &[Script], query: &str) -> Vec<Match> {
     let q = query.trim_start();
-    let ql = q.to_lowercase();
     let mut out: Vec<Match> = Vec::new();
     // "keyword rest" (or "title rest"): this script, these arguments
     for s in scripts.iter().filter(|s| !s.args.is_empty()) {
         let triggers = s.keyword.iter().cloned().chain(std::iter::once(s.title.to_lowercase()));
         for t in triggers {
-            if let Some(rest) = ql.strip_prefix(&t).filter(|r| r.starts_with(char::is_whitespace)) {
+            // where the trigger would end, found in the query as typed:
+            // lowercasing can change a character's length in bytes ("İ")
+            let spaces = t.matches(char::is_whitespace).count();
+            let Some((end, _)) = q.match_indices(char::is_whitespace).nth(spaces) else { continue };
+            if q[..end].to_lowercase() == t {
                 // the arguments keep the case they were typed in
-                let given = split_args(&q[q.len() - rest.len()..], s.args.len());
+                let given = split_args(&q[end..], s.args.len());
                 out.push(Match { script: s.clone(), score: 0.99, given });
                 break;
             }
@@ -637,6 +640,17 @@ mod tests {
         assert_eq!(split_args("a  b c", 2), vec!["a".to_string(), "b c".to_string()]);
         assert_eq!(split_args("one", 3), vec!["one".to_string()]);
         assert!(split_args("   ", 2).is_empty());
+    }
+
+    #[test]
+    fn arguments_are_cut_from_the_query_as_typed() {
+        let all = vec![script("Translate", Some("tr"), 1), script("İzmir Saati", None, 1)];
+        let given = |q: &str| matches(&all, q)[0].given.clone();
+        assert_eq!(given("tr İİİ"), ["İİİ"], "\"İ\" grows by a byte when lowercased");
+        assert_eq!(given("tr İİ"), ["İİ"]);
+        assert_eq!(given("TR Hello"), ["Hello"]);
+        assert_eq!(given("tr שלום עולם"), ["שלום עולם"]);
+        assert_eq!(given("İZMIR SAATI Şimdi"), ["Şimdi"], "a title of two words");
     }
 
     #[test]
