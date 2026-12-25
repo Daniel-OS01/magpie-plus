@@ -1107,11 +1107,16 @@ pub fn fts_search(conn: &Connection, query: &str, limit: usize) -> Result<Vec<i6
 }
 
 /// Sanitize free text into an FTS5 query: each token quoted, prefix-matched, AND-joined.
+/// A quote inside a word becomes a break, as unicode61 indexed it, so `צה"ל`
+/// is the phrase `צה ל`. Punctuation standing alone yields no FTS term and
+/// would make the whole AND match nothing, so it is dropped beside real words.
 pub fn build_fts_query(input: &str) -> String {
+    let has_term = |s: &str| s.chars().any(char::is_alphanumeric);
+    let any_term = has_term(input);
     input
         .split_whitespace()
-        .map(|tok| tok.replace('"', ""))
-        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.replace('"', " ").trim().to_string())
+        .filter(|tok| !tok.is_empty() && (!any_term || has_term(tok)))
         .map(|tok| format!("\"{tok}\"*"))
         .collect::<Vec<_>>()
         .join(" AND ")
@@ -1342,6 +1347,8 @@ mod tests {
         assert_eq!(hits("בבית English"), [2]);
         assert_eq!(hits("בַּיִת־עִבְרִית"), [2]);
         assert_eq!(hits("צה\"ל"), [4]);
+        assert_eq!(hits("צה\"ל - מלון"), [4], "a lone dash is not a term");
+        assert_eq!(hits("בבית & English"), [2]);
         assert_eq!(hits("מלכ"), [5]);
         assert!(hits("עבודה").is_empty());
         assert!(hits("לון").is_empty());
@@ -1780,6 +1787,9 @@ mod tests {
         assert_eq!(build_fts_query("hello world"), "\"hello\"* AND \"world\"*");
         assert_eq!(build_fts_query("a \"b\" NOT"), "\"a\"* AND \"b\"* AND \"NOT\"*");
         assert_eq!(build_fts_query("  "), "");
+        assert_eq!(build_fts_query("a - b & c"), "\"a\"* AND \"b\"* AND \"c\"*");
+        assert_eq!(build_fts_query("++"), "\"++\"*", "callers still reach their substring match");
+        assert_eq!(build_fts_query("צה\"ל"), "\"צה ל\"*");
         // FTS operators are neutralized inside quotes
         let conn = open_in_memory().unwrap();
         upsert_repo(&conn, &sample(1, "a/b", "c")).unwrap();

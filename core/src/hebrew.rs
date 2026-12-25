@@ -91,10 +91,11 @@ pub(crate) fn file_queries(input: &str) -> (String, Option<String>) {
             vec![chunk]
         };
         for word in words {
-            let raw = crate::db::build_fts_query(word);
-            if raw.is_empty() {
+            // Punctuation alone has no FTS term and would empty the AND.
+            if !word.chars().any(char::is_alphanumeric) {
                 continue;
             }
+            let raw = crate::db::build_fts_query(word);
             let raw = format!("{RAW}:({raw})");
             let Some(norm) = normalize_token(word) else {
                 exact.push(raw.clone());
