@@ -31,6 +31,10 @@ pub struct RepoSyncState {
 }
 
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// For opening while another connection brings an old file index up to date.
+/// The refresh took 3 s for 200 MB of text from a cold cache, so 3 GB take
+/// most of a minute.
+const INDEX_UPGRADE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
@@ -41,14 +45,13 @@ pub fn open(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    // Another connection may be rebuilding the file index, which can take
-    // longer than the usual timeout. No meta table yet means nothing to rebuild.
-    let rebuild = hebrew_index_outdated(&conn).unwrap_or(false);
-    if rebuild {
-        conn.busy_timeout(std::time::Duration::from_secs(600))?;
+    // No meta table yet means no index to wait for.
+    let upgrade = meta_get(&conn, HEBREW_INDEX).is_ok_and(|v| v.as_deref() != Some(HEBREW_INDEX_VERSION));
+    if upgrade {
+        conn.busy_timeout(INDEX_UPGRADE_TIMEOUT)?;
     }
     migrate(&conn)?;
-    if rebuild {
+    if upgrade {
         conn.busy_timeout(BUSY_TIMEOUT)?;
     }
     Ok(conn)
@@ -603,19 +606,42 @@ const HEBREW_INDEX: &str = "file_hebrew_index";
 /// gives other terms for the same text.
 const HEBREW_INDEX_VERSION: &str = "2";
 
-fn hebrew_index_outdated(conn: &Connection) -> Result<bool> {
-    Ok(meta_get(conn, HEBREW_INDEX)?.as_deref() == Some("1"))
-}
-
-/// Rebuild an index whose terms an older `index_terms` made. The triggers
-/// remove a row by computing its terms again, so this must come before any
-/// step that updates or deletes files.
+/// Give the rows whose terms changed since version 1 their current ones. Not a
+/// 'rebuild': the app opens the database before it shows a window, and that
+/// takes minutes with a few GB of text. The triggers remove a row by computing
+/// its terms again, so this must come before any step that updates or deletes
+/// files. The files table stays untouched, so none of its triggers fire.
 fn refresh_hebrew_index(conn: &Connection) -> Result<()> {
-    if !hebrew_index_outdated(conn)? {
+    if meta_get(conn, HEBREW_INDEX)?.as_deref() != Some("1") {
         return Ok(());
     }
-    conn.execute("INSERT INTO files_fts(files_fts) VALUES ('rebuild')", [])
-        .context("rebuild the file index with the current Hebrew search terms")?;
+    // Not he_terms: that column is computed for every row that reads it.
+    let mut files = conn.prepare("SELECT name, path, coalesce(content, ''), id FROM files")?;
+    let mut delete = conn.prepare(
+        "INSERT INTO files_fts(files_fts, rowid, name, path, content, he_terms)
+         SELECT 'delete', id, name, path, content, ?2 FROM files WHERE id = ?1",
+    )?;
+    let mut insert = conn.prepare(
+        "INSERT INTO files_fts(rowid, name, path, content, he_terms)
+         SELECT id, name, path, content, ?2 FROM files WHERE id = ?1",
+    )?;
+    let mut rows = files.query([])?;
+    while let Some(row) = rows.next()? {
+        let mut may_differ = false;
+        for column in 0..3 {
+            may_differ |= crate::hebrew::may_differ_from_v1(row.get_ref(column)?.as_bytes()?);
+        }
+        if !may_differ {
+            continue;
+        }
+        // The text he_terms is made of, see migrate_hebrew_index.
+        let text = [row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_str()?].join(" ");
+        if let Some((old, new)) = crate::hebrew::terms_changed_since_v1(&text) {
+            let id: i64 = row.get(3)?;
+            delete.execute(params![id, old]).context("remove the old Hebrew search terms")?;
+            insert.execute(params![id, new]).context("add the current Hebrew search terms")?;
+        }
+    }
     meta_set(conn, HEBREW_INDEX, HEBREW_INDEX_VERSION)
 }
 
@@ -1462,7 +1488,7 @@ mod tests {
     /// A version 1 database: its index holds the terms the first normaliser
     /// gave, which split at typographic quotes and skipped presentation forms.
     #[test]
-    fn hebrew_index_of_version_one_is_rebuilt_before_its_rows_change() {
+    fn hebrew_index_of_version_one_is_refreshed_before_its_rows_change() {
         let dir = std::env::temp_dir().join(format!("magpie-db-hebrew-v2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("v1.db");
@@ -1474,11 +1500,17 @@ mod tests {
                  INSERT INTO files(id, folder_id, path, name, size, mtime, content, ocr_revision, text_embed_dirty) VALUES
                    (1, 1, '/w/1', 'n', 1, 1, 'חיילי צה”ל הגיעו', 'r', 0),
                    (2, 1, '/w/2', 'n', 1, 1, '\u{fb2a}לום רב', 'r', 0),
-                   (3, 2, '/w/3', 'n', 1, 1, '\u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a} \u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a} \u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a}', 'r', 0);
+                   (3, 2, '/w/3', 'n', 1, 1, '\u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a} \u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a} \u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a}', 'r', 0),
+                   (4, 1, '/w/4', 'ד”ר.png', 1, 1, NULL, 'r', 0),
+                   (5, 1, '/w/5', 'n', 1, 1, 'בית “ספר” don’t', 'r', 0),
+                   (6, 1, '/w/6', 'n', 1, 1, NULL, 'r', 0);
                  INSERT INTO files_fts(rowid, name, path, content, he_terms) VALUES
                    (1, 'n', '/w/1', 'חיילי צה”ל הגיעו', 'wחיילי wצה wל wהגיעו pגיעו '),
                    (2, 'n', '/w/2', '\u{fb2a}לום רב', 'wרב '),
-                   (3, 'n', '/w/3', '\u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a} \u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a} \u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a}', '');
+                   (3, 'n', '/w/3', '\u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a} \u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a} \u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a}\u{fb2a}', ''),
+                   (4, 'ד”ר.png', '/w/4', NULL, 'wד wר '),
+                   (5, 'n', '/w/5', 'בית “ספר” don’t', 'wבית wספר '),
+                   (6, 'n', '/w/6', NULL, '');
                  CREATE TRIGGER files_ai AFTER INSERT ON files BEGIN
                      INSERT INTO files_fts(rowid, name, path, content, he_terms)
                      VALUES (new.id, new.name, new.path, new.content, new.he_terms);
@@ -1491,7 +1523,7 @@ mod tests {
         }
         // Two connections at once. Both also run the repair that deletes the
         // row of the broken UNC folder, whose new terms outnumber all the stored
-        // ones: FTS5 reports a corrupt index if that comes before the rebuild.
+        // ones: FTS5 reports a corrupt index if that comes before the refresh.
         let conns: Vec<_> = (0..2)
             .map(|_| {
                 let path = path.clone();
@@ -1515,7 +1547,7 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
-        assert_eq!(kept, (2, 2, 1, 0));
+        assert_eq!(kept, (5, 5, 1, 0));
 
         let hits = |query: &str| {
             crate::files::files_fts_search(conn, query, 10).unwrap().into_iter().map(|(id, _)| id).collect::<Vec<_>>()
@@ -1526,6 +1558,8 @@ mod tests {
         for query in ["שלום", "\u{fb2a}לום", "\u{fb2a}\u{fb25}\u{fb4b}\u{fb26}"] {
             assert_eq!(hits(query), [2], "{query}");
         }
+        assert_eq!(hits("דר"), [4]);
+        assert_eq!(hits("ספר"), [5]);
         conn.execute("UPDATE files SET content = 'ג’ירפה' WHERE id = 1", []).unwrap();
         check();
         assert_eq!(hits("צהל"), [0; 0]);
@@ -1537,19 +1571,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Each index entry holds a word its file does not, which only a rewrite
+    /// of that entry would remove.
     #[test]
-    fn opening_waits_for_a_long_index_rebuild() {
-        let dir = std::env::temp_dir().join(format!("magpie-db-rebuild-wait-{}", std::process::id()));
+    fn hebrew_index_refresh_leaves_rows_with_the_same_terms_alone() {
+        let conn = open_in_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders(id, path) VALUES (1, '/w');
+             INSERT INTO files(id, folder_id, path, name, size, mtime, content) VALUES
+               (1, 1, '/w/1', 'n', 1, 1, 'שלום world'),
+               (2, 1, '/w/2', 'n', 1, 1, 'don’t “שלום”'),
+               (3, 1, '/w/3', 'n', 1, 1, 'א”'),
+               (4, 1, '/w/4', 'n', 1, 1, 'é”א'),
+               (5, 1, '/w/5', 'n', 1, 1, NULL),
+               (6, 1, '/w/6', 'n', 1, 1, 'צה”ל');
+             INSERT INTO files_fts(files_fts) VALUES ('delete-all');
+             INSERT INTO files_fts(rowid, name, path, content, he_terms)
+             SELECT id, name, path, content || ' planted', 'wplanted ' FROM files WHERE id < 6;
+             INSERT INTO files_fts(rowid, name, path, content, he_terms)
+             SELECT id, name, path, content, 'wצה wל ' FROM files WHERE id = 6;
+             UPDATE meta SET value = '1' WHERE key = 'file_hebrew_index';",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let ids = |query: &str| -> Vec<i64> {
+            let mut stmt = conn.prepare("SELECT rowid FROM files_fts WHERE files_fts MATCH ?1 ORDER BY rowid").unwrap();
+            let ids = stmt.query_map([query], |r| r.get(0)).unwrap();
+            ids.map(|id| id.unwrap()).collect()
+        };
+        assert_eq!(meta_get(&conn, HEBREW_INDEX).unwrap().as_deref(), Some("2"));
+        assert_eq!(ids("he_terms:wplanted"), [1, 2, 3, 4, 5]);
+        assert_eq!(ids("he_terms:wצהל"), [6]);
+    }
+
+    #[test]
+    fn opening_waits_for_a_long_index_upgrade() {
+        let dir = std::env::temp_dir().join(format!("magpie-db-upgrade-wait-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("v1.db");
-        let first = open(&path).unwrap();
-        meta_set(&first, HEBREW_INDEX, "1").unwrap();
-        let tx = write_tx(&first).unwrap();
-        let second = std::thread::spawn(move || open(&path).map(|_| ()));
+        // version 1, and a database from before it
+        let opens: Vec<_> = [Some("1"), None]
+            .into_iter()
+            .map(|version| {
+                let path = dir.join(format!("{version:?}.db"));
+                let first = open(&path).unwrap();
+                match version {
+                    Some(v) => meta_set(&first, HEBREW_INDEX, v).unwrap(),
+                    None => assert_eq!(first.execute("DELETE FROM meta WHERE key = ?1", [HEBREW_INDEX]).unwrap(), 1),
+                }
+                first.execute_batch("BEGIN IMMEDIATE").unwrap();
+                meta_set(&first, HEBREW_INDEX, HEBREW_INDEX_VERSION).unwrap();
+                (first, std::thread::spawn(move || open(&path).map(|_| ())))
+            })
+            .collect();
         std::thread::sleep(BUSY_TIMEOUT + std::time::Duration::from_secs(1));
-        tx.commit().unwrap();
-        second.join().unwrap().unwrap();
-        drop(first);
+        for (first, second) in opens {
+            first.execute_batch("COMMIT").unwrap();
+            second.join().unwrap().unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

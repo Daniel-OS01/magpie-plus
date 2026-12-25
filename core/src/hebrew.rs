@@ -98,8 +98,12 @@ fn strip_prefixes(word: &str) -> impl Iterator<Item = &str> {
 /// Tag original normalized words separately from expansions so FTS can
 /// distinguish literal matches from words found only by dropping a prefix.
 pub(crate) fn index_terms(text: &str) -> String {
+    tagged_terms(tokens(text).filter_map(normalize_token))
+}
+
+fn tagged_terms(words: impl Iterator<Item = String>) -> String {
     let mut out = String::new();
-    for word in tokens(text).filter_map(normalize_token) {
+    for word in words {
         out.push('w');
         out.push_str(&word);
         out.push(' ');
@@ -110,6 +114,42 @@ pub(crate) fn index_terms(text: &str) -> String {
         }
     }
     out
+}
+
+/// The terms an index of version 1 holds: it split at typographic quotes and
+/// skipped presentation forms. Only for the refresh of such an index, which
+/// must name the stored terms to remove them. Never change what it returns.
+fn index_terms_v1(text: &str) -> String {
+    let is_letter = |c: char| ('א'..='ת').contains(&c);
+    let is_mark = |c: char| is_mark(c) && c != '\u{fb1e}';
+    tagged_terms(
+        text.split(|c: char| !c.is_alphanumeric() && !is_mark(c))
+            .filter(|word| word.chars().any(is_letter) && word.chars().all(|c| is_letter(c) || is_mark(c)))
+            .map(|word| word.chars().filter(|&c| is_letter(c)).filter_map(base_letters).collect()),
+    )
+}
+
+/// The version 1 and the current terms of a text, if they differ.
+pub(crate) fn terms_changed_since_v1(text: &str) -> Option<(String, String)> {
+    let (old, new) = (index_terms_v1(text), index_terms(text));
+    (old != new).then_some((old, new))
+}
+
+/// Whether the terms of a UTF-8 text can differ from version 1 at all: it holds
+/// U+05F0 to U+05F2, U+FB1D to U+FB4F, or a typographic quote that may stand
+/// between Hebrew letters. Works on bytes, as it reads every indexed text, and
+/// skips the quotes of don’t and “שלום”, which are too common to look closer.
+pub(crate) fn may_differ_from_v1(text: &[u8]) -> bool {
+    text.iter().enumerate().any(|(at, byte)| match byte {
+        0xd7 => matches!(text.get(at + 1), Some(0xb0..=0xb2)),
+        0xef => matches!(text.get(at + 1..at + 3), Some([0xac, 0x9d..=0xbf] | [0xad, ..=0x8f])),
+        // A form from the block above right after the quote is found by itself.
+        0xe2 => {
+            matches!(text.get(at + 1..at + 4), Some([0x80, 0x98 | 0x99 | 0x9c..=0x9e, 0xd7]))
+                && text[..at].last().is_some_and(|&b| !b.is_ascii() || b == b'\'' || b == b'"')
+        }
+        _ => false,
+    })
 }
 
 /// The expanded MATCH query and its exact-match subset. Scope raw terms to
@@ -260,5 +300,45 @@ mod tests {
         assert_eq!(index_terms("\u{fb4f}והים"), "wאלוהימ ");
         assert_eq!(index_terms("ב\u{fb1e}ית"), "wבית ", "a mark");
         assert_eq!(index_terms("בית\u{fb29}ספר"), "wבית wספר ", "a plus sign");
+    }
+
+    #[test]
+    fn version_one_terms_stay_as_they_were_stored() {
+        for (text, terms) in [
+            ("הַבַּיִת־צה״ל מלון המלון מים", "wהבית pבית wצהל wמלונ wהמלונ pמלונ wמימ "),
+            ("ץףןםך ובבית קובץ42", "wצפנמכ wובבית pבבית pבית "),
+            ("חיילי צה”ל", "wחיילי wצה wל "),
+            ("\u{fb2a}לום רב \u{5f0}", "wרב "),
+        ] {
+            assert_eq!(index_terms_v1(text), terms, "{text}");
+        }
+    }
+
+    /// Every text of up to five of these characters: a miss would leave stale
+    /// terms in the index, and the next change of that row would corrupt it.
+    #[test]
+    fn the_byte_test_finds_every_text_whose_terms_changed() {
+        const CHARS: [&str; 13] =
+            ["א", "ם", "\u{5b7}", "״", "'", " ", "a", "‘", "”", "\u{2013}", "\u{5f0}", "\u{fb1e}", "\u{fb4f}"];
+        let mut changed = 0;
+        for mut n in 0..CHARS.len().pow(5) {
+            let mut text = String::new();
+            while n > 0 {
+                text.push_str(CHARS[n % CHARS.len()]);
+                n /= CHARS.len();
+            }
+            if terms_changed_since_v1(&text).is_some() {
+                changed += 1;
+                assert!(may_differ_from_v1(text.as_bytes()), "{text:?}");
+            }
+        }
+        assert!(changed > 0);
+        for c in ('\u{5f0}'..='\u{5f2}').chain('\u{fb1d}'..='\u{fb4f}') {
+            assert!(may_differ_from_v1(c.to_string().as_bytes()), "{c:?}");
+        }
+        for quote in ['\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{201e}'] {
+            assert!(may_differ_from_v1(format!("צה{quote}ל").as_bytes()), "{quote}");
+        }
+        assert!(!may_differ_from_v1("don’t “שלום” \u{2013} 'בית' ״ספר״ \u{fb01}".as_bytes()));
     }
 }
