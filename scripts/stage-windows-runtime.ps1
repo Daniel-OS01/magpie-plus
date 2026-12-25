@@ -1,7 +1,8 @@
 param([string]$Package)
 
 $ErrorActionPreference = 'Stop'
-if (!(Get-Command dotnet -ErrorAction SilentlyContinue)) {
+# A runtime-only install has dotnet but no SDK, so it cannot verify packages
+if (!(Get-Command dotnet -ErrorAction SilentlyContinue) -or !(dotnet --list-sdks)) {
     throw 'Install the .NET SDK for NuGet signature verification, then run dotnet --info.'
 }
 $repo = Split-Path -Parent $PSScriptRoot

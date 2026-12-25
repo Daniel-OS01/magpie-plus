@@ -16,7 +16,7 @@ $cacheName = 'microsoft.ml.onnxruntime.1.31.0.nupkg'
 $cache = Join-Path $temp $cacheName
 $saved = $env:TMP, $env:TEMP, $env:PATH
 
-$state = @{ Network = 'good'; Downloads = 0 }
+$state = @{ Network = 'good'; Downloads = 0; Sdks = '8.0.100 [C:\sdk]'; VerifyExit = 0 }
 function Invoke-WebRequest([string]$Uri, [string]$OutFile) {
     $state.Downloads++
     if ($state.Network -eq 'good') { Copy-Item -LiteralPath $good -Destination $OutFile; return }
@@ -28,7 +28,10 @@ function Get-FileHash([string]$Algorithm, [string]$LiteralPath) {
     $match = $real.Hash -eq (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $good).Hash
     @{ Hash = if ($match) { $pinned } else { 'mismatch' } }
 }
-function dotnet { $global:LASTEXITCODE = 0 }
+function dotnet {
+    if ($args[0] -eq '--list-sdks') { $global:LASTEXITCODE = 0; return $state.Sdks }
+    $global:LASTEXITCODE = $state.VerifyExit
+}
 
 function Assert([bool]$Condition, [string]$What) { if (!$Condition) { throw "FAILED: $What" } }
 function Assert-Throws([string]$Pattern, [hashtable]$Arguments = @{}) {
@@ -82,9 +85,22 @@ try {
     Assert-Throws 'Unexpected Microsoft ONNX Runtime package hash' @{ Package = $bad }
     Assert ($state.Downloads -eq 0) 'a bad supplied package fell back to a download'
 
-    # A missing SDK is reported before any download.
-    Remove-Item -LiteralPath Function:\dotnet
+    # A package with the right hash but a rejected signature is never accepted.
     Remove-Item -LiteralPath $cache
+    $state.VerifyExit = 1
+    Assert-Throws 'signature verification failed'
+    Assert ((Get-TempNames) -eq '') "a rejected signature left: $(Get-TempNames)"
+    Assert-Throws 'signature verification failed' @{ Package = $good }
+    $state.VerifyExit = 0
+
+    # A runtime without an SDK is reported before any download.
+    $state.Downloads = 0
+    $state.Sdks = $null
+    Assert-Throws 'Install the \.NET SDK'
+    Assert ($state.Downloads -eq 0) 'downloaded with only the .NET runtime'
+
+    # A missing dotnet is reported before any download.
+    Remove-Item -LiteralPath Function:\dotnet
     $env:PATH = ''
     Assert-Throws 'Install the \.NET SDK'
     Assert ($state.Downloads -eq 0) 'downloaded without the .NET SDK'
