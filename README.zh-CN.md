@@ -17,6 +17,8 @@ Magpie Plus 是 [newdee/magpie](https://github.com/newdee/magpie) 的 Windows �
 
 本分支以 Windows 11 x64 和 WebView2 为目标。请参阅[构建和启动说明](docs/adr/0001-hebrew-ocr-engines.md)。本分支已禁用自动更新。
 
+**从 0.6.20 或更早版本更新前，请先备份数据库。** 新版本首次启动时会更新希伯来语搜索索引，之后旧版本无法再打开该数据库。先从托盘图标退出 Magpie Plus，再打开 `%APPDATA%\io.github.daniel-os01.magpie-plus`，把 `stars.db` 和 `stars.db-wal`（如果存在）一起复制到备份文件夹，并保留原文件名。首次启动可能较慢，索引更新完成后才会显示窗口。要恢复旧版本，请先退出程序并安装旧版本，在启动前把数据文件夹里的 `stars.db`、`stars.db-wal` 和 `stars.db-shm` 移走，再放回备份。
+
 ## 上游 Magpie 下载
 
 在 [GitHub Releases](https://github.com/newdee/magpie/releases) 下载对应的安装包。Windows 提供 NSIS 安装程序，macOS 提供适用于 Apple Silicon 的 DMG，Linux 提供 AppImage、DEB 和 RPM。Linux 版自带微软的 ONNX Runtime，支持 Ubuntu 22.04 及更新版本，以及其他使用 glibc 2.35 或更高版本的发行版。

@@ -17,6 +17,15 @@ You can search by filename or a phrase from a document. With semantic search ena
 
 The fork targets Windows 11 x64 with WebView2. See the [build and startup guide](docs/adr/0001-hebrew-ocr-engines.md) for local builds, system Tesseract and ONNX Runtime. Use [Release → Run workflow](https://github.com/Daniel-OS01/magpie-plus/actions/workflows/release.yml) on main to publish a release. Automatic updates are disabled pending a signed fork feed.
 
+**Before updating from 0.6.20 or earlier, back up the database.** The first start of a newer version updates the Hebrew search index, and older versions cannot open the database afterwards. Going back needs the backup or a new index.
+
+1. Quit Magpie Plus from the tray icon. Closing the window leaves it running.
+2. Open `%APPDATA%\io.github.daniel-os01.magpie-plus` in Explorer.
+3. Copy `stars.db`, and `stars.db-wal` if it is there, to a backup folder. The `-wal` file can hold recent changes, so keep the two together and under their original names.
+4. Update and start Magpie Plus. The first start can take longer, and no window appears until the index is updated.
+
+To go back, quit Magpie Plus and install the older version. Before starting it, move `stars.db`, `stars.db-wal` and `stars.db-shm` out of the data folder and copy the backup in.
+
 ## Upstream Magpie downloads
 
 Upstream Magpie installers are available from [newdee/magpie Releases](https://github.com/newdee/magpie/releases). Linux builds include Microsoft's ONNX Runtime and require Ubuntu 22.04 or later, or another distribution with glibc 2.35 or later.
