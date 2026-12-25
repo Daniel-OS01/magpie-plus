@@ -1,4 +1,5 @@
 import { runConfirmedAction } from "./confirmed-action";
+import { shortcutKey } from "./palette";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
@@ -3756,7 +3757,7 @@ export default function App() {
         }
         setSelected(next);
       };
-      switch (e.key) {
+      switch (shortcutKey(e)) {
         case "ArrowDown":
           e.preventDefault();
           if (topRowActive && (calcHit || bangHit) && max >= 0) {
