@@ -287,6 +287,13 @@ fn store_imported(
     Ok(imported)
 }
 
+/// Parse a settings snapshot string, tolerating a leading UTF-8 BOM that
+/// Windows editors and PowerShell often prepend.
+fn parse_snapshot_json(raw: &str) -> Result<serde_json::Value, String> {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    serde_json::from_str(text).map_err(err_str)
+}
+
 /// Read a snapshot back: apply the meta half here, hand the frontend half
 /// back for localStorage. Unknown keys are ignored; the token can't sneak in.
 #[tauri::command]
@@ -296,7 +303,7 @@ pub(crate) async fn import_settings(
     path: String,
 ) -> Result<serde_json::Value, String> {
     let raw = std::fs::read_to_string(&path).map_err(err_str)?;
-    let doc: serde_json::Value = serde_json::from_str(&raw).map_err(err_str)?;
+    let doc = parse_snapshot_json(&raw)?;
     let (meta, frontend) = snapshot_halves(&doc)?;
     let values = checked_meta(&meta)?;
     let imported = {
@@ -872,6 +879,15 @@ mod import_tests {
             "edit_with": rules, "scripts_dir": "/not/on/this/computer",
         }));
         assert_eq!(values.unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_bom_prefixed_snapshot_parses_cleanly() {
+        let raw = "\u{feff}{\"magpie_settings\":1,\"meta\":{\"ui_lang\":\"en\"},\"frontend\":{\"magpie.theme\":\"dark\"}}";
+        let doc = parse_snapshot_json(raw).unwrap();
+        let (meta, frontend) = snapshot_halves(&doc).unwrap();
+        assert_eq!(checked_meta(&meta).unwrap(), [("ui_lang", "en".to_string())]);
+        assert_eq!(frontend, json!({ "magpie.theme": "dark" }));
     }
 
     #[test]
