@@ -78,6 +78,7 @@ pub fn recent(path: &Path, limit: usize) -> Result<(Vec<Entry>, usize)> {
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
     let body = String::from_utf8_lossy(&bytes);
+    let body = body.strip_prefix('\u{feff}').unwrap_or(&body);
     let all: Vec<Entry> = body
         .lines()
         .enumerate()
@@ -221,6 +222,18 @@ mod tests {
         for q in ["note x", "notes", "笔记", "notebook", "", "no"] {
             assert!(!is_list_query(q), "{q:?}");
         }
+    }
+
+    #[test]
+    fn recent_keeps_first_note_after_utf8_bom() {
+        let dir = std::env::temp_dir().join(format!("magpie-notes-bom-{}", std::process::id()));
+        let path = dir.join("notes.md");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "\u{feff}- 2026-09-01 10:00  first after bom\r\n- 2026-09-02 10:00  second\r\n").unwrap();
+        let (list, total) = recent(&path, 5).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(list.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["second", "first after bom"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
