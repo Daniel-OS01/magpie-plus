@@ -33,6 +33,74 @@ pub(crate) const EXPORTABLE_META: &[&str] = &[
     magpie_core::pins::META_KEY,
 ];
 
+/// Write to `dest` via a unique sibling temporary file and replace `dest` only
+/// after the write and sync succeed, so a failed or partial write leaves any
+/// existing file at `dest` intact.
+fn write_atomic_with<F>(dest: &Path, write_fn: F) -> std::io::Result<()>
+where
+    F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+{
+    use std::io::ErrorKind;
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = dest.file_name().ok_or_else(|| {
+        std::io::Error::new(ErrorKind::InvalidInput, "destination has no file name")
+    })?;
+    let pid = std::process::id();
+
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut name = std::ffi::OsString::from(".");
+        name.push(file_name);
+        name.push(format!(".{pid}.{seq}.tmp"));
+        let candidate = parent.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            "could not create a unique temporary export file",
+        ));
+    };
+
+    let write_res = write_fn(&mut file).and_then(|()| file.sync_all());
+    // Drop the handle before renaming or removing: Windows refuses to
+    // delete or replace a file while an open handle remains.
+    drop(file);
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn write_settings_file(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    write_atomic_with(dest, |file| file.write_all(bytes))
+}
+
 /// Write a settings snapshot (backend meta + the frontend's localStorage
 /// half, passed in) to a JSON file the user picked.
 #[tauri::command]
@@ -41,21 +109,24 @@ pub(crate) async fn export_settings(
     path: String,
     frontend: serde_json::Value,
 ) -> Result<(), String> {
-    let conn = state.db.lock().await;
-    let mut meta = serde_json::Map::new();
-    for key in EXPORTABLE_META {
-        if let Some(v) = db::meta_get(&conn, key).map_err(err_str)? {
-            meta.insert((*key).into(), serde_json::Value::String(v));
+    let doc = {
+        let conn = state.db.lock().await;
+        let mut meta = serde_json::Map::new();
+        for key in EXPORTABLE_META {
+            if let Some(v) = db::meta_get(&conn, key).map_err(err_str)? {
+                meta.insert((*key).into(), serde_json::Value::String(v));
+            }
         }
-    }
-    let text = magpie_core::semantic::choice(&conn, &state.model_dir).map_err(err_str)?;
-    let image = magpie_core::semantic::image_enabled(&conn, text).map_err(err_str)?;
-    meta.insert(magpie_core::semantic::IMAGE_META_KEY.into(), json!(if image { "1" } else { "0" }));
-    for (key, model) in magpie_core::models::resolved_selection(&conn).map_err(err_str)? {
-        meta.insert(key.into(), json!(model));
-    }
-    let doc = json!({ "magpie_settings": 1, "meta": meta, "frontend": frontend });
-    std::fs::write(&path, serde_json::to_string_pretty(&doc).map_err(err_str)?).map_err(err_str)?;
+        let text = magpie_core::semantic::choice(&conn, &state.model_dir).map_err(err_str)?;
+        let image = magpie_core::semantic::image_enabled(&conn, text).map_err(err_str)?;
+        meta.insert(magpie_core::semantic::IMAGE_META_KEY.into(), json!(if image { "1" } else { "0" }));
+        for (key, model) in magpie_core::models::resolved_selection(&conn).map_err(err_str)? {
+            meta.insert(key.into(), json!(model));
+        }
+        json!({ "magpie_settings": 1, "meta": meta, "frontend": frontend })
+    };
+    let bytes = serde_json::to_string_pretty(&doc).map_err(err_str)?;
+    write_settings_file(Path::new(&path), bytes.as_bytes()).map_err(err_str)?;
     Ok(())
 }
 
@@ -593,12 +664,124 @@ pub(crate) fn set_ui_lang(app: AppHandle, state: State<'_, AppState>, lang: Stri
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::io::{ErrorKind, Write};
+
+    struct ExportTempDir(PathBuf);
+
+    impl ExportTempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "magpie-settings-export-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed),
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ExportTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// The same list decides what an export writes and what an import accepts.
     #[test]
     fn a_settings_snapshot_never_carries_credentials() {
         for key in super::EXPORTABLE_META {
             assert!(!key.contains("token"), "{key} must stay on this machine");
         }
+    }
+
+    #[test]
+    fn a_failed_export_write_preserves_the_prior_file_and_cleans_up_temp() {
+        let dir = ExportTempDir::new("partial-fail");
+        let dest = dir.path().join("magpie-settings.json");
+        let prior = r#"{"magpie_settings":1,"meta":{"ui_lang":"en"},"frontend":{}}"#;
+        std::fs::write(&dest, prior).unwrap();
+
+        let err = write_atomic_with(&dest, |file| {
+            file.write_all(br#"{"magpie_settings":1,"partial"#)?;
+            Err(std::io::Error::new(ErrorKind::WriteZero, "simulated disk full"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WriteZero);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), prior);
+
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, [std::ffi::OsString::from("magpie-settings.json")]);
+    }
+
+    #[test]
+    fn exporting_settings_creates_and_replaces_existing_file_cleanly() {
+        let dir = ExportTempDir::new("replace");
+        let dest = dir.path().join("magpie-settings.json");
+        let first = r#"{"magpie_settings":1,"meta":{"ui_lang":"en"},"frontend":{}}"#;
+        let second = r#"{"magpie_settings":1,"meta":{"ui_lang":"zh"},"frontend":{"theme":"dark"}}"#;
+
+        write_settings_file(&dest, first.as_bytes()).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), first);
+
+        write_settings_file(&dest, second.as_bytes()).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), second);
+
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, [std::ffi::OsString::from("magpie-settings.json")]);
+    }
+
+    #[test]
+    fn a_failed_replace_cleans_up_the_temp_file() {
+        let dir = ExportTempDir::new("dir-dest");
+        let dest = dir.path().join("existing-dir");
+        std::fs::create_dir(&dest).unwrap();
+
+        assert!(write_settings_file(&dest, b"{}").is_err());
+        assert!(dest.is_dir());
+
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, [std::ffi::OsString::from("existing-dir")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_readonly_destination_is_preserved_on_windows() {
+        let dir = ExportTempDir::new("readonly");
+        let dest = dir.path().join("magpie-settings.json");
+        let prior = r#"{"magpie_settings":1,"meta":{"ui_lang":"en"},"frontend":{}}"#;
+        std::fs::write(&dest, prior).unwrap();
+        let mut perms = std::fs::metadata(&dest).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&dest, perms).unwrap();
+
+        let res = write_settings_file(&dest, br#"{"magpie_settings":1,"meta":{},"frontend":{}}"#);
+
+        let mut perms = std::fs::metadata(&dest).unwrap().permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&dest, perms).unwrap();
+
+        assert!(res.is_err());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), prior);
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, [std::ffi::OsString::from("magpie-settings.json")]);
     }
 }
 
