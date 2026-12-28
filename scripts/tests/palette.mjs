@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { deleteInTurn, recordedKey, scriptResult, searchByImage, sendClipText, shortcutKey, tabIndex, withoutClips } from "../../src/palette.ts";
+import {
+  deleteInTurn,
+  parseStringList,
+  parseWebScope,
+  recordedKey,
+  scriptResult,
+  searchByImage,
+  sendClipText,
+  shortcutKey,
+  tabIndex,
+  withoutClips,
+} from "../../src/palette.ts";
 
 const press = (key, code, ...mods) => ({
   key,
@@ -119,4 +130,20 @@ for (const same of [true, false]) {
   assert.equal(scriptResult("compact", true, same), "line");
   assert.equal(scriptResult("silent", true, same), null);
   assert.equal(scriptResult("silent", false, same), "error");
+}
+
+// Damaged or non-array saved tab lists (e.g. from a hand-edited or corrupted
+// settings import) must fall back to empty rather than crashing startup.
+for (const bad of [null, "", "{", "{}", "null", "123", "true", '"local"']) {
+  assert.deepEqual(parseStringList(bad), []);
+}
+assert.deepEqual(parseStringList('["local", 42, null, "clips"]'), ["local", "clips"]);
+assert.deepEqual(parseStringList('["web", "stars"]'), ["web", "stars"]);
+
+// Saved web scope falls back to "all" when damaged.
+assert.equal(parseWebScope("all"), "all");
+assert.equal(parseWebScope("bookmarks"), "bookmarks");
+assert.equal(parseWebScope("history"), "history");
+for (const bad of [null, "", "bogus", "{}"]) {
+  assert.equal(parseWebScope(bad), "all");
 }

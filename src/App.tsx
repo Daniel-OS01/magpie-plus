@@ -1,5 +1,16 @@
 import { runConfirmedAction } from "./confirmed-action";
-import { deleteInTurn, recordedKey, scriptResult, searchByImage, sendClipText, shortcutKey, tabIndex, withoutClips } from "./palette";
+import {
+  deleteInTurn,
+  parseStringList,
+  parseWebScope,
+  recordedKey,
+  scriptResult,
+  searchByImage,
+  sendClipText,
+  shortcutKey,
+  tabIndex,
+  withoutClips,
+} from "./palette";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
@@ -991,12 +1002,21 @@ function orderedSources(saved: string[]): SourceDef[] {
 
 function loadTabOrder(): string[] {
   try {
-    const raw = localStorage.getItem("magpie.taborder");
-    if (raw) return orderedSources(JSON.parse(raw)).map((s) => s.id);
+    const saved = parseStringList(localStorage.getItem("magpie.taborder"));
+    if (saved.length > 0) return orderedSources(saved).map((s) => s.id);
   } catch {
     /* fall through to default */
   }
   return DEFAULT_ORDER;
+}
+
+function loadHiddenTabs(): string[] {
+  try {
+    return parseStringList(localStorage.getItem("magpie.tabhidden"));
+  } catch {
+    /* default: nothing hidden */
+  }
+  return [];
 }
 
 const IMAGE_EXT_RE = /\.(jpe?g|png|webp|bmp|gif)$/i;
@@ -1178,15 +1198,7 @@ export default function App() {
   // user-customizable tab order, visibility, and which tab opens on launch.
   // Hidden ids are stored (not visible ones) so future sources default to shown.
   const [sourceOrder, setSourceOrder] = useState<string[]>(loadTabOrder);
-  const [hiddenTabs, setHiddenTabs] = useState<string[]>(() => {
-    try {
-      const raw = localStorage.getItem("magpie.tabhidden");
-      if (raw) return JSON.parse(raw) as string[];
-    } catch {
-      /* default: nothing hidden */
-    }
-    return [];
-  });
+  const [hiddenTabs, setHiddenTabs] = useState<string[]>(loadHiddenTabs);
   const sources = useMemo(() => {
     const visible = orderedSources(sourceOrder).filter((s) => !hiddenTabs.includes(s.id));
     // never let the tab strip go empty, whatever storage says
@@ -1203,12 +1215,7 @@ export default function App() {
   const tabResetRef = useRef(tabReset);
   tabResetRef.current = tabReset;
   const [sourceIdx, setSourceIdx] = useState(() => {
-    let hidden: string[] = [];
-    try {
-      hidden = JSON.parse(localStorage.getItem("magpie.tabhidden") ?? "[]") as string[];
-    } catch {
-      /* nothing hidden */
-    }
+    const hidden = loadHiddenTabs();
     let visible = loadTabOrder().filter((id) => !hidden.includes(id));
     if (visible.length === 0) visible = loadTabOrder();
     const want = localStorage.getItem("magpie.defaulttab") || "local";
@@ -1239,7 +1246,7 @@ export default function App() {
     return saved && SORTS.some((s) => s.id === saved) ? saved : "relevance";
   });
   const [webScope, setWebScopeState] = useState<WebScope>(
-    () => (localStorage.getItem("magpie.webscope") as WebScope) || "all",
+    () => parseWebScope(localStorage.getItem("magpie.webscope")),
   );
   const [localScope, setLocalScope] = useState<LocalScope>(() => {
     const saved = localStorage.getItem("magpie.scope") as LocalScope | null;

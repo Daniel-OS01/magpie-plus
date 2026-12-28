@@ -127,3 +127,23 @@ export function scriptResult(
   if (mode === "fullOutput") return "done";
   return mode === "compact" ? "line" : null;
 }
+
+/// Parse a JSON-encoded list of strings from localStorage (such as saved tab
+/// order or hidden tabs). Damaged or non-array values fall back to empty
+/// instead of throwing or returning a non-array at startup.
+export function parseStringList(raw: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((x): x is string => typeof x === "string");
+  } catch {
+    return [];
+  }
+}
+
+/// Validate a saved web scope preference from localStorage.
+export function parseWebScope(raw: string | null): "all" | "bookmarks" | "history" {
+  if (raw === "bookmarks" || raw === "history") return raw;
+  return "all";
+}
