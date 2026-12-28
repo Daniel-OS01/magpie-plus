@@ -304,7 +304,7 @@ pub(crate) async fn save_pdf_markdown(state: State<'_, AppState>, path: String, 
         return Err("save as a .md file".into());
     }
     let md = pdf_markdown_of(&state, &path).await?;
-    std::fs::write(&dest, &md).map_err(err_str)?;
+    write_file_atomically(Path::new(&dest), md.as_bytes()).map_err(err_str)?;
     Ok(md.chars().count())
 }
 

@@ -17,6 +17,7 @@ mod models;
 mod notices;
 mod bin;
 
+pub(crate) use settings::write_file_atomically;
 pub(crate) use stars::*;
 pub(crate) use local::*;
 pub(crate) use hotkeys::*;

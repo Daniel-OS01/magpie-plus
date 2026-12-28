@@ -297,7 +297,7 @@ pub(crate) async fn save_clip_image(state: State<'_, AppState>, clip_id: i64, de
         clips::image_clip_jpeg(&conn, clip_id).map_err(err_str)?
     }
     .ok_or("that clip is not an image")?;
-    std::fs::write(&dest, &jpeg).map_err(err_str)?;
+    write_file_atomically(Path::new(&dest), &jpeg).map_err(err_str)?;
     Ok(jpeg.len() as u64)
 }
 
