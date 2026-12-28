@@ -68,6 +68,18 @@ pub(crate) async fn set_note_path(state: State<'_, AppState>, path: String) -> R
     Ok(note_path_from(&conn, &state.db_path).to_string_lossy().into_owned())
 }
 
+/// Create the notes file if missing without ever truncating an existing file.
+fn ensure_note_file_exists(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Open the notes file in whatever handles markdown; created empty if it does
 /// not exist yet, so the click always lands somewhere.
 #[tauri::command]
@@ -76,12 +88,7 @@ pub(crate) async fn open_note_file(state: State<'_, AppState>) -> Result<(), Str
         let conn = state.db.lock().await;
         note_path_from(&conn, &state.db_path)
     };
-    if !path.exists() {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(err_str)?;
-        }
-        std::fs::write(&path, "").map_err(err_str)?;
-    }
+    ensure_note_file_exists(&path).map_err(err_str)?;
     open_default(&path, "the note file")
 }
 
@@ -270,5 +277,52 @@ pub(crate) fn recent_downloads() -> Vec<serde_json::Value> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoteTempDir(PathBuf);
+
+    impl NoteTempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "magpie-note-file-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed),
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for NoteTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn ensure_note_file_exists_creates_missing_file_and_parents() {
+        let dir = NoteTempDir::new("create");
+        let path = dir.path().join("nested").join("notes.md");
+        ensure_note_file_exists(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn ensure_note_file_exists_never_truncates_existing_notes() {
+        let dir = NoteTempDir::new("preserve");
+        let path = dir.path().join("notes.md");
+        std::fs::write(&path, "# My notes\nkeep this\n").unwrap();
+        ensure_note_file_exists(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# My notes\nkeep this\n");
+    }
 }
 

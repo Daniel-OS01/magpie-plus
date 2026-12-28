@@ -96,7 +96,7 @@ where
     Ok(())
 }
 
-fn write_settings_file(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_file_atomically(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     write_atomic_with(dest, |file| file.write_all(bytes))
 }
@@ -126,7 +126,7 @@ pub(crate) async fn export_settings(
         json!({ "magpie_settings": 1, "meta": meta, "frontend": frontend })
     };
     let bytes = serde_json::to_string_pretty(&doc).map_err(err_str)?;
-    write_settings_file(Path::new(&path), bytes.as_bytes()).map_err(err_str)?;
+    write_file_atomically(Path::new(&path), bytes.as_bytes()).map_err(err_str)?;
     Ok(())
 }
 
@@ -729,10 +729,10 @@ mod tests {
         let first = r#"{"magpie_settings":1,"meta":{"ui_lang":"en"},"frontend":{}}"#;
         let second = r#"{"magpie_settings":1,"meta":{"ui_lang":"zh"},"frontend":{"theme":"dark"}}"#;
 
-        write_settings_file(&dest, first.as_bytes()).unwrap();
+        write_file_atomically(&dest, first.as_bytes()).unwrap();
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), first);
 
-        write_settings_file(&dest, second.as_bytes()).unwrap();
+        write_file_atomically(&dest, second.as_bytes()).unwrap();
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), second);
 
         let entries: Vec<_> = std::fs::read_dir(dir.path())
@@ -748,7 +748,7 @@ mod tests {
         let dest = dir.path().join("existing-dir");
         std::fs::create_dir(&dest).unwrap();
 
-        assert!(write_settings_file(&dest, b"{}").is_err());
+        assert!(write_file_atomically(&dest, b"{}").is_err());
         assert!(dest.is_dir());
 
         let entries: Vec<_> = std::fs::read_dir(dir.path())
@@ -770,7 +770,7 @@ mod tests {
         readonly_perms.set_readonly(true);
         std::fs::set_permissions(&dest, readonly_perms).unwrap();
 
-        let res = write_settings_file(&dest, br#"{"magpie_settings":1,"meta":{},"frontend":{}}"#);
+        let res = write_file_atomically(&dest, br#"{"magpie_settings":1,"meta":{},"frontend":{}}"#);
 
         std::fs::set_permissions(&dest, orig_perms).unwrap();
 
