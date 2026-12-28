@@ -765,15 +765,14 @@ mod tests {
         let dest = dir.path().join("magpie-settings.json");
         let prior = r#"{"magpie_settings":1,"meta":{"ui_lang":"en"},"frontend":{}}"#;
         std::fs::write(&dest, prior).unwrap();
-        let mut perms = std::fs::metadata(&dest).unwrap().permissions();
-        perms.set_readonly(true);
-        std::fs::set_permissions(&dest, perms).unwrap();
+        let orig_perms = std::fs::metadata(&dest).unwrap().permissions();
+        let mut readonly_perms = orig_perms.clone();
+        readonly_perms.set_readonly(true);
+        std::fs::set_permissions(&dest, readonly_perms).unwrap();
 
         let res = write_settings_file(&dest, br#"{"magpie_settings":1,"meta":{},"frontend":{}}"#);
 
-        let mut perms = std::fs::metadata(&dest).unwrap().permissions();
-        perms.set_readonly(false);
-        std::fs::set_permissions(&dest, perms).unwrap();
+        std::fs::set_permissions(&dest, orig_perms).unwrap();
 
         assert!(res.is_err());
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), prior);
